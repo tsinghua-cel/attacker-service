@@ -12,6 +12,7 @@ import (
 	"github.com/google/uuid"
 	log "github.com/sirupsen/logrus"
 	"github.com/tsinghua-cel/attacker-service/ai/compatible"
+	"github.com/tsinghua-cel/attacker-service/ai/roundlog"
 	"github.com/tsinghua-cel/attacker-service/common"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
@@ -41,6 +42,17 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 	}
 	ticker := time.NewTicker(time.Second)
 	defer ticker.Stop()
+	roundLimit := 0
+	if n, e := strconv.Atoi(os.Getenv("AI_MAX_ROUNDS")); e == nil && n > 0 && n <= 10000 {
+		roundLimit = n
+	}
+	dryRun, _ := strconv.ParseBool(os.Getenv("AI_DRY_RUN"))
+	warmupSlots := 0
+	if n, e := strconv.Atoi(os.Getenv("AI_WARMUP_SLOTS")); e == nil && n > 0 && n <= 256 {
+		warmupSlots = n
+	}
+	warmupUntil := time.Now().Add(time.Duration(warmupSlots) * time.Duration(chain.SecondsPerSlot) * time.Second)
+	completedRounds := 0
 	attempted := int64(-1)
 	lastUID := ""
 	for {
@@ -50,10 +62,15 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		case <-ticker.C:
 		}
 		cfg := compatible.FromEnv()
-		status := types.AIStatus{Model: cfg.Model, LastAppliedUID: lastUID}
+		status := types.AIStatus{Model: cfg.Model, LastAppliedUID: lastUID, DryRun: dryRun, RoundLimit: roundLimit, CompletedRounds: completedRounds}
 		if err := cfg.Validate(); err != nil {
 			status.State = "waiting_for_configuration"
 			status.Error = err.Error()
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		if time.Now().Before(warmupUntil) {
+			status.State = "warming_up"
 			telemetry.SetAIStatus(status)
 			continue
 		}
@@ -125,7 +142,10 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			continue
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
-		content, err := cfg.Complete(callCtx, systemPrompt(), data)
+		callStarted := time.Now()
+		system := systemPrompt()
+		content, err := cfg.Complete(callCtx, system, data)
+		elapsed := time.Since(callStarted).Milliseconds()
 		cancel()
 		var strategy types.Strategy
 		if err == nil {
@@ -137,22 +157,30 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if err == nil && common.CurrentSlot() >= start {
 			err = fmt.Errorf("response missed target slot")
 		}
-		if err == nil {
+		if err == nil && !dryRun {
 			err = p.Attacker.UpdateStrategy(strategy)
 		}
 		if err != nil {
 			status.State = "error"
 			status.Error = err.Error()
 			log.WithError(err).Warn("AI round rejected")
+		} else if dryRun {
+			status.State = "validated"
+			log.WithFields(log.Fields{"target_slot": start, "uid": strategy.Uid}).Info("AI strategy validated in dry run")
 		} else {
 			status.State = "applied"
 			lastUID = strategy.Uid
 			status.LastAppliedUID = lastUID
 			log.WithFields(log.Fields{"start_slot": start, "end_slot": end, "uid": lastUID}).Info("AI strategy applied")
 		}
+		completedRounds++
+		status.CompletedRounds = completedRounds
 		telemetry.SetAIStatus(status)
+		if err := roundlog.Append(cfg, system, data, content, strategy, status, "ai-selfish", p.MinValidatorIndex, callStarted, elapsed); err != nil {
+			log.WithError(err).Error("could not append AI round log")
+		}
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
-			audit := map[string]interface{}{"input": json.RawMessage(data), "response": content, "strategy": strategy, "status": status}
+			audit := map[string]interface{}{"input": json.RawMessage(data), "response": content, "strategy": strategy, "status": status, "elapsed_ms": elapsed, "request_config": map[string]interface{}{"model": cfg.Model, "token_limit_field": cfg.TokenLimitField, "max_tokens": cfg.MaxTokens, "reasoning_effort": cfg.ReasoningEffort}}
 			encoded, _ := json.MarshalIndent(audit, "", "  ")
 			// Fixed-size round ring bounds disk growth; latest observation is stored separately.
 			path := filepath.Join(dir, fmt.Sprintf("ai-selfish-round-%03d.json", round%256))
@@ -164,6 +192,11 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			} else {
 				log.Warn("could not persist AI round")
 			}
+		}
+		if roundLimit > 0 && completedRounds >= roundLimit {
+			status.State = "completed"
+			telemetry.SetAIStatus(status)
+			return
 		}
 	}
 }

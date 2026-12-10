@@ -22,3 +22,6 @@ go.work
 .idea
 .vscode
 build
+
+# Local model credentials
+/aikey.txt

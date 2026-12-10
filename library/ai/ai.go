@@ -11,6 +11,7 @@ import (
 
 	log "github.com/sirupsen/logrus"
 	"github.com/tsinghua-cel/attacker-service/ai/compatible"
+	"github.com/tsinghua-cel/attacker-service/ai/roundlog"
 	"github.com/tsinghua-cel/attacker-service/common"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
@@ -93,7 +94,9 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			continue
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
+		callStarted := time.Now()
 		content, err := cfg.Complete(callCtx, prompt, data)
+		elapsed := time.Since(callStarted).Milliseconds()
 		cancel()
 		var strategy types.Strategy
 		if err == nil {
@@ -116,6 +119,9 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			log.WithFields(log.Fields{"start_slot": start, "end_slot": end, "uid": lastUID}).Info("AI strategy applied")
 		}
 		telemetry.SetAIStatus(status)
+		if err := roundlog.Append(cfg, prompt, data, content, strategy, status, "ai", p.MinValidatorIndex, callStarted, elapsed); err != nil {
+			log.WithError(err).Error("could not append AI round log")
+		}
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
 			audit := map[string]interface{}{"input": json.RawMessage(data), "response": content, "strategy": strategy, "status": status}
 			encoded, _ := json.MarshalIndent(audit, "", "  ")

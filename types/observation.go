@@ -14,13 +14,16 @@ type BlockReceipt struct {
 }
 
 type AIStatus struct {
-	State          string `json:"state"`
-	UpdatedAt      string `json:"updated_at"`
-	Model          string `json:"model,omitempty"`
-	RoundStartSlot int64  `json:"round_start_slot"`
-	RoundEndSlot   int64  `json:"round_end_slot"`
-	LastAppliedUID string `json:"last_applied_uid,omitempty"`
-	Error          string `json:"error,omitempty"`
+	DryRun          bool   `json:"dry_run,omitempty"`
+	CompletedRounds int    `json:"completed_rounds,omitempty"`
+	RoundLimit      int    `json:"round_limit,omitempty"`
+	State           string `json:"state"`
+	UpdatedAt       string `json:"updated_at"`
+	Model           string `json:"model,omitempty"`
+	RoundStartSlot  int64  `json:"round_start_slot"`
+	RoundEndSlot    int64  `json:"round_end_slot"`
+	LastAppliedUID  string `json:"last_applied_uid,omitempty"`
+	Error           string `json:"error,omitempty"`
 }
 
 // Optional interface keeps existing strategy backends compatible.

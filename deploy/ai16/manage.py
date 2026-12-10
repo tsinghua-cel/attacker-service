@@ -33,13 +33,16 @@ def wait(fn,description,seconds=120):
 
 def reload_service(i):
     name=service_name(i)
+    settings=dict(line.split('=',1) for line in (ROOT/f'env/node-{i:02d}.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
+    strategy=settings.get('AI_STRATEGY','ai')
+    if strategy not in ('ai','ai-selfish'):raise ValueError('AI_STRATEGY must be ai or ai-selfish')
     docker('stop','-t','10',name);docker('rm',name)
     docker('run','-d','--name',name,'--network',NETWORK,'--ip',f'10.186.18.{140+i}',
            '--label',f'experiment={NETWORK}','--cpus','2','--memory','2g','--restart','unless-stopped',
            '--log-opt','max-size=10m','--log-opt','max-file=3','--env-file',ROOT/f'env/node-{i:02d}.env',
            '-v',f'{ROOT}/bin/attacker:/app/attacker:ro','-v',f'{FRESH}/config/node-{i:02d}.toml:/config/attacker.toml:ro',
            '-v',f'{FRESH}/data/attacker-{i:02d}:/data','-v','/etc/ssl/certs:/etc/ssl/certs:ro',
-           'ubuntu:22.04','/app/attacker','--config=/config/attacker.toml','--strategy=ai',
+           'ubuntu:22.04','/app/attacker','--config=/config/attacker.toml',f'--strategy={strategy}',
            f'--min-hack-idx={i-1}',f'--max-hack-idx={i-1}',f'--project-id=ai16-node{i:02d}-fresh-20261210','--loglevel=info')
     docker('network','connect','--gw-priority','1',EGRESS,name)
     wait(lambda:request(service_url(i)+'/v1/ai/status').get('state'),f'service {i}')

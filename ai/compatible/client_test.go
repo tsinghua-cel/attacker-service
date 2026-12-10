@@ -38,7 +38,7 @@ func TestCompatibleRequestAndFailures(t *testing.T) {
 				w.Write([]byte(test.reply))
 			}))
 			defer srv.Close()
-			c := Config{srv.URL + "/v1", secret, "chosen-later", time.Second, 100}
+			c := Config{BaseURL: srv.URL + "/v1", APIKey: secret, Model: "chosen-later", Timeout: time.Second, MaxTokens: 100}
 			got, err := c.Complete(context.Background(), "system", json.RawMessage(`{"node_id":"01"}`))
 			if (err != nil) != test.wantError {
 				t.Fatalf("got %q, %v", got, err)
@@ -66,5 +66,53 @@ func TestEnvironmentAliases(t *testing.T) {
 	t.Setenv("AI_API_KEY", "preferred")
 	if FromEnv().APIKey != "preferred" {
 		t.Fatal("key precedence")
+	}
+}
+
+func TestModernAndLegacyTokenLimits(t *testing.T) {
+	for _, field := range []string{"", "max_tokens", "max_completion_tokens"} {
+		t.Run(field, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var payload map[string]interface{}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Error(err)
+				}
+				expected := field
+				if expected == "" {
+					expected = "max_tokens"
+				}
+				other := "max_tokens"
+				if expected == other {
+					other = "max_completion_tokens"
+				}
+				if payload[expected] != float64(4096) || payload[other] != nil {
+					t.Error("wrong token limit wire field")
+				}
+				if field == "max_completion_tokens" {
+					if payload["reasoning_effort"] != "low" {
+						t.Error("reasoning setting missing")
+					}
+				} else if payload["reasoning_effort"] != nil {
+					t.Error("unexpected provider parameter")
+				}
+				w.Write([]byte(`{"choices":[{"message":{"content":"{}"},"finish_reason":"stop"}]}`))
+			}))
+			defer srv.Close()
+			cfg := Config{BaseURL: srv.URL, Model: "selected-model", Timeout: time.Second, MaxTokens: 4096, TokenLimitField: field}
+			if field == "max_completion_tokens" {
+				cfg.ReasoningEffort = "low"
+			}
+			if _, err := cfg.Complete(context.Background(), "system", json.RawMessage(`{}`)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	t.Setenv("AI_TOKEN_LIMIT_FIELD", "max_completion_tokens")
+	t.Setenv("AI_REASONING_EFFORT", "low")
+	if cfg := FromEnv(); cfg.TokenLimitField != "max_completion_tokens" || cfg.ReasoningEffort != "low" {
+		t.Fatal("new environment settings missing")
+	}
+	if (Config{BaseURL: "http://localhost", Model: "m", TokenLimitField: "messages"}).Validate() == nil {
+		t.Fatal("invalid field accepted")
 	}
 }

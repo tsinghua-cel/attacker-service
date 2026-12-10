@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/tsinghua-cel/attacker-service/ai/roundlog"
 	"github.com/tsinghua-cel/attacker-service/common"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
@@ -41,6 +45,9 @@ func (a roundAttacker) GetBackend() types.ServiceBackend      { return a.b }
 func (a roundAttacker) GetChainBaseInfo() types.ChainBaseInfo { return a.chain }
 func (a roundAttacker) UpdateStrategy(s types.Strategy) error { return a.b.UpdateStrategy(s) }
 func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
+	t.Setenv("AI_WARMUP_SLOTS", "0")
+	t.Setenv("AI_MAX_ROUNDS", "0")
+	t.Setenv("AI_DRY_RUN", "false")
 	windows := make(chan int64, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct{ Messages []struct{ Content string } }
@@ -101,4 +108,101 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 	}
 	cancel()
 	<-done
+}
+
+func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
+	for _, failure := range []bool{false, true} {
+		t.Run(strconv.FormatBool(failure), func(t *testing.T) {
+			var calls atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if failure {
+					w.WriteHeader(429)
+					return
+				}
+				var wire struct{ Messages []struct{ Content string } }
+				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+					t.Error(err)
+					return
+				}
+				var in decisionInput
+				if err := json.Unmarshal([]byte(wire.Messages[1].Content), &in); err != nil {
+					t.Error(err)
+					return
+				}
+				reply := map[string]interface{}{"uid": in.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(in.Target, 10), Level: in.Level, Actions: map[string]string{}}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: in.Self, AttackerStartSlot: int(in.Target), AttackerEndSlot: int(in.Target)}}}
+				content, _ := json.Marshal(reply)
+				json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
+			}))
+			defer srv.Close()
+			t.Setenv("AI_BASE_URL", srv.URL)
+			t.Setenv("AI_MODEL", "test-only")
+			t.Setenv("AI_WARMUP_SLOTS", "0")
+			t.Setenv("AI_MAX_ROUNDS", "1")
+			t.Setenv("AI_DRY_RUN", "true")
+			t.Setenv("AI_SELFISH_ROUND_SLOTS", "1")
+			t.Setenv("AI_TARGET_LEAD_SLOTS", "2")
+			dir := t.TempDir()
+			t.Setenv("AI_DATA_DIR", dir)
+			common.InitSlotTool(6, 16, time.Now().Unix()-32*6)
+			chain := common.GetChainBaseInfo()
+			b := &roundBackend{applied: make(chan types.Strategy, 2)}
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			new(Instance).Run(ctx, types.LibraryParams{Attacker: roundAttacker{b: b, chain: chain}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
+			status := b.AIStatus()
+			if ctx.Err() != nil || calls.Load() != 1 || len(b.applied) != 0 || status.State != "completed" || status.CompletedRounds != 1 || !status.DryRun || status.LastAppliedUID != "" {
+				t.Fatalf("bad bounded dry run: %+v, calls %d", status, calls.Load())
+			}
+			paths, err := filepath.Glob(filepath.Join(dir, "ai-selfish-round-*.json"))
+			if err != nil || len(paths) != 1 {
+				t.Fatal("missing final audit")
+			}
+			raw, err := os.ReadFile(paths[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			var audit struct {
+				Status types.AIStatus `json:"status"`
+			}
+			if err := json.Unmarshal(raw, &audit); err != nil {
+				t.Fatal(err)
+			}
+			want := "validated"
+			if failure {
+				want = "error"
+			}
+			journal, err := os.ReadFile(filepath.Join(dir, "agent-rounds.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var record roundlog.Record
+			if err := json.Unmarshal(journal, &record); err != nil {
+				t.Fatal(err)
+			}
+			if record.Status.State != want || record.ValidatorIndex != 3 || len(record.Input) == 0 || len(record.Request) == 0 || (!failure && record.Output == "") {
+				t.Fatalf("incomplete round journal: %+v", record)
+			}
+			if audit.Status.State != want {
+				t.Fatalf("audit outcome %s != %s", audit.Status.State, want)
+			}
+		})
+	}
+}
+
+func TestWarmupDoesNotCallModel(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(500) }))
+	defer srv.Close()
+	t.Setenv("AI_BASE_URL", srv.URL)
+	t.Setenv("AI_MODEL", "test-only")
+	t.Setenv("AI_WARMUP_SLOTS", "4")
+	common.InitSlotTool(6, 16, time.Now().Unix()-32*6)
+	b := &roundBackend{applied: make(chan types.Strategy, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	new(Instance).Run(ctx, types.LibraryParams{Attacker: roundAttacker{b: b, chain: common.GetChainBaseInfo()}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
+	if calls.Load() != 0 || b.AIStatus().State != "warming_up" {
+		t.Fatalf("warmup called model: %d %+v", calls.Load(), b.AIStatus())
+	}
 }

@@ -30,10 +30,37 @@ go build -o build/bin/attacker ./cmd/attacker
 | `AI_REQUEST_TIMEOUT_SECONDS` | `45` | 单次模型请求超时 |
 | `AI_TARGET_LEAD_SLOTS` | `ceil(timeout / seconds_per_slot) + 1` | 从发起时当前 slot 到目标 slot 的距离，允许 1–256；默认本实验为 9 |
 | `AI_STRATEGY_LEVEL` | `0` | 要求模型原样返回的优先级，0–100 |
-| `AI_DATA_DIR` | 无 | observation.json 与最近 256 轮审计文件目录 |
+| `AI_DATA_DIR` | 无 | observation.json、最近 256 轮审计文件以及默认 agent-rounds.jsonl 的目录 |
+| `AI_ROUND_LOG_FILE` | `$AI_DATA_DIR/agent-rounds.jsonl` | 每 agent 独立的追加日志路径；两者均未设置时不落盘 |
+| `AI_TOKEN_LIMIT_FIELD` | `max_tokens` | 可设为 `max_completion_tokens`，用于 GPT-6.1 Sol 等推理模型 |
+| `AI_REASONING_EFFORT` | 不传 | 供应商支持时可设为 `low` 等值 |
+| `AI_MAX_ROUNDS` | `0`（不限） | 最多调用多少轮；失败也计数，达到后状态为 `completed`，进程继续采集 |
+| `AI_WARMUP_SLOTS` | `0` | 模型首次请求前等待的 slot 数，验收设为 4，给新区块接收时间和收益采样留出时间 |
+| `AI_DRY_RUN` | `false` | `true` 时调用真实模型并校验响应，记录 `validated`，不安装规则 |
 
 提供完整 JSON，即使不采取特殊动作，也必须返回目标 slot 的 `actions: {}`。只接受 `uid`、`slots`、`validator`，且 uid 必须等于 request_id；只允许一个目标 slot、一条自身验证者记录、指定 level 和目录内动作。`slots: []`、错误范围、未知/未来 root、越界延迟、Markdown 围栏及额外字段均拒绝。
 
 修改投票/parent root 时，在安装前重新查询选定 slot，若对应 root 已改变则拒绝本轮。执行时仍按 slot 查询；安装后发生重组可能改变解析结果，这属于现有 slot 选择接口的限制。响应必须在目标 slot 开始前到达并完成校验，过期则丢弃，不顺延到别的 slot。
 
 每次安装完整替换目标 slot 的旧规则（包括清空），只为本验证者的该 slot 配置角色范围，保留其他未来决策及最近 32 个 slot 的规则，供延迟中的 Hook 继续执行；更旧规则清理。审计文件 `ai-selfish-round-NNN.json` 保存输入、模型响应、解析策略和状态。本次准备代码不自动切换现有部署。
+
+## GPT-6.1 Sol 输入输出验收
+
+使用 `AI_MODEL=gpt-6.1-sol`、`AI_TOKEN_LIMIT_FIELD=max_completion_tokens`、`AI_REASONING_EFFORT=low`。`AI_MAX_TOKENS` 通过所选字段发送，该上限也包含模型的推理 token。本实验验收使用 4096 token、60 秒请求超时、目标提前 11 slots。
+
+每节点设置 `AI_MAX_ROUNDS=2`、`AI_DRY_RUN=true`，请求结束后自动停止模型调用。`/v1/ai/status` 包含 `dry_run`、`completed_rounds`、`round_limit`；每轮审计中的状态 `validated` 表示格式、作用范围、动作和时效校验通过，`error` 表示该轮失败。最终 `completed` 只表示达到轮数上限，需查看每轮状态确认是否通过。
+
+审计额外保存 `elapsed_ms` 和不含凭据的 `request_config`。重新启动进程会重新计数；如需停止以后重启自动发起测试，可暂时清空 `AI_MODEL`。`AI_STRATEGY=ai-selfish` 写在节点 env 中，`manage.py reload` 会据此选择策略。
+
+## 每个 agent 的完整输入输出日志
+
+`ai` 和 `ai-selfish` 每轮结束后追加一行 JSON 到 `AI_ROUND_LOG_FILE`，文件权限为 0600，重启后继续追加，不覆盖历史轮次。每个进程必须使用独立文件；文件不会自动轮转或清理。
+
+每行包含 `agent_id`、`validator_index`、起止时间、`elapsed_ms`、`request`（实际发送的模型参数与完整 system/user messages）、方便直接查看的结构化 `input`、原样 `output` 文本、解析后的 `strategy` 和最终 `status`。解析拒绝、超时、HTTP 失败也会记录；没有模型文本时 `output` 为空，原因在 `status.error`。日志不包含 API key、Authorization 或供应商错误响应体，也不包含模型未公开的内部思考过程。请求执行中可从 status 看到 generating；本轮日志在请求结束后写入并同步到磁盘，进程被强制终止时尚未完成的请求不会有完成记录。
+
+```sh
+# 格式化查看最后一轮
+ tail -n 1 /data/ai/agent-rounds.jsonl | jq .
+# 只看每轮结构化输入、模型返回和结果
+ jq '{agent_id, started_at, input, output, status}' /data/ai/agent-rounds.jsonl
+```
