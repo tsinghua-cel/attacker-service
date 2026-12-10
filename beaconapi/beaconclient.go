@@ -273,8 +273,8 @@ func (b *BeaconGwClient) getAttesterDuties(epoch int, vals []int) ([]*apiv1.Atte
 		return nil, err
 	}
 	indices := make([]phase0.ValidatorIndex, len(vals))
-	for _, val := range vals {
-		indices = append(indices, phase0.ValidatorIndex(val))
+	for i, val := range vals {
+		indices[i] = phase0.ValidatorIndex(val)
 	}
 	if len(indices) == 0 {
 		// get validators list
@@ -391,11 +391,7 @@ func (b *BeaconGwClient) GetCurrentEpochAttestDuties() ([]types.AttestDuty, erro
 	slotPerEpoch, _ := b.GetIntConfig(SLOTS_PER_EPOCH)
 	curSlot, _ := strconv.Atoi(latestHeader.Header.Message.Slot)
 	epoch := curSlot / slotPerEpoch
-	vals := make([]int, 64)
-	for i := 0; i < len(vals); i++ {
-		vals[i] = i
-	}
-	return b.GetAttesterDuties(epoch, vals)
+	return b.GetAttesterDuties(epoch, nil)
 }
 
 func (b *BeaconGwClient) GetNextEpochAttestDuties() ([]types.AttestDuty, error) {
@@ -406,11 +402,7 @@ func (b *BeaconGwClient) GetNextEpochAttestDuties() ([]types.AttestDuty, error) 
 	slotPerEpoch, _ := b.GetIntConfig(SLOTS_PER_EPOCH)
 	curSlot, _ := strconv.Atoi(latestHeader.Header.Message.Slot)
 	epoch := curSlot / slotPerEpoch
-	vals := make([]int, 64)
-	for i := 0; i < len(vals); i++ {
-		vals[i] = i
-	}
-	return b.GetAttesterDuties(epoch+1, vals)
+	return b.GetAttesterDuties(epoch+1, nil)
 }
 
 func (b *BeaconGwClient) getBlockReward(slot int) (*apiv1.BlockRewards, error) {

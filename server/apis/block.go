@@ -35,7 +35,7 @@ func (s *BlockAPI) GetNewParentRoot(slot uint64, pubkey string, parentRoot strin
 	if t, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := t.Actions["BlockGetNewParentRoot"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), pubkey, parentRoot)
+			r := runObservedAction(s.b, t, "BlockGetNewParentRoot", action, int64(slot), pubkey, parentRoot)
 			result.Cmd = r.Cmd
 			report = true
 			if r.Result != nil {
@@ -105,7 +105,7 @@ func (s *BlockAPI) todoActionsWithSlot(slot uint64, name string) types.AttackerR
 				"slot":       slot,
 				"checkpoint": name,
 			}).Trace("find slot and action")
-			r := action.RunAction(s.b, int64(slot), "")
+			r := runObservedAction(s.b, t, name, action, int64(slot), "")
 			result.Cmd = r.Cmd
 			report = true
 		}
@@ -153,7 +153,7 @@ func (s *BlockAPI) todoActionsWithSignedBlock(slot uint64, pubkey string, signed
 			//	log.WithError(err).WithField("slot", slot).Error("get block instance failed")
 			//	return result
 			//}
-			r := action.RunAction(s.b, int64(slot), pubkey, signedDenebBlock)
+			r := runObservedAction(s.b, t, name, action, int64(slot), pubkey, signedDenebBlock)
 			result.Cmd = r.Cmd
 			report = true
 			if newBlockBase64, err := common.SignedDenebBlockToBase64(signedDenebBlock); err != nil {

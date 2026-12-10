@@ -22,6 +22,7 @@ type ActionIns interface {
 }
 
 type InternalSlotStrategy struct {
+	UID     string               `json:"uid,omitempty"`
 	Slot    SlotIns              `json:"slot"`
 	Level   int                  `json:"level"`
 	Actions map[string]ActionIns `json:"actions"`

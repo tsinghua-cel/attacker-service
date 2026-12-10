@@ -20,6 +20,7 @@ import (
 	"github.com/tsinghua-cel/attacker-service/feedback"
 	"github.com/tsinghua-cel/attacker-service/generator"
 	"github.com/tsinghua-cel/attacker-service/generator/utils"
+	"github.com/tsinghua-cel/attacker-service/observation"
 	"github.com/tsinghua-cel/attacker-service/openapi"
 	"github.com/tsinghua-cel/attacker-service/rpc"
 	"github.com/tsinghua-cel/attacker-service/server/apis"
@@ -37,6 +38,12 @@ type validatorKeysInfo struct {
 }
 
 type Server struct {
+	strategyMu        sync.RWMutex
+	updateMu          sync.Mutex
+	cacheMu           sync.Mutex
+	aiMu              sync.RWMutex
+	aiStatus          types.AIStatus
+	observer          *observation.Collector
 	config            *config.Config
 	rpcAPIs           []rpc.API   // List of APIs currently provided by the node
 	http              *httpServer //
@@ -204,7 +211,7 @@ func (s *Server) monitorDuties() {
 	dutyTicker := time.NewTicker(time.Minute)
 	defer dutyTicker.Stop()
 
-	slotsPerEpoch := int64(32)
+	slotsPerEpoch := int64(s.GetSlotsPerEpoch())
 	dumped := make(map[int64]bool)
 
 	for {
@@ -256,6 +263,7 @@ func (s *Server) monitorDuties() {
 
 func (s *Server) Start() {
 	s.initTools()
+	s.startObservations()
 	// start RPC endpoints
 	err := s.startRPC()
 	if err != nil {
@@ -314,7 +322,9 @@ func (s *Server) GetHeightByNumber(number *big.Int) (*ethtype.Header, error) {
 }
 
 func (s *Server) GetStrategy() *types.Strategy {
-	return s.strategy
+	s.strategyMu.RLock()
+	defer s.strategyMu.RUnlock()
+	return cloneStrategy(s.strategy)
 }
 
 func (s *Server) GetValidatorRoleByPubkey(slot int, pubkey string) types.RoleType {
@@ -448,19 +458,15 @@ func (s *Server) GetValidatorRole(slot int, valIdx int) types.RoleType {
 		}
 		slot, _ = strconv.Atoi(header.Header.Message.Slot)
 	}
+	s.strategyMu.RLock()
+	defer s.strategyMu.RUnlock()
 	return s.strategy.GetValidatorRole(valIdx, int64(slot))
 }
 
 func (s *Server) GetInternalSlotStrategy() []*slotstrategy.InternalSlotStrategy {
-	var err error
-	if len(s.internal) == 0 {
-		s.internal, err = slotstrategy.ParseToInternalSlotStrategy(s, s.strategy.Slots)
-		if err != nil {
-			log.WithError(err).Error("parse strategy failed")
-			return nil
-		}
-	}
-	return s.internal
+	s.strategyMu.RLock()
+	defer s.strategyMu.RUnlock()
+	return append([]*slotstrategy.InternalSlotStrategy(nil), s.internal...)
 }
 func (s *Server) GetSlotRoot(slot int64) (string, error) {
 	return s.beaconClient.GetSlotRoot(slot)
@@ -481,92 +487,110 @@ func (s *Server) dumpDuties(epoch int64) error {
 	return nil
 }
 
-// UpdateStrategy only update strategy slots and actions, not update validators.
-func (s *Server) UpdateStrategy(strategy types.Strategy) error {
-	check := false
-	if strategy.Uid != "" {
-		check = true
+// Clone strategy snapshots before changing their maps or validator scopes.
+func cloneStrategy(input *types.Strategy) *types.Strategy {
+	if input == nil {
+		return &types.Strategy{}
 	}
-	//log.WithField("uid", strategy.Uid).Debug("goto parse and update strategy")
-
-	if check {
-		if st := dbmodel.GetStrategyByUUID(strategy.Uid); st != nil {
-			log.WithError(errors.New("strategy already exist")).Error("strategy already exist")
-			return errors.New("strategy already exist")
+	out := *input
+	out.Validators = append([]types.ValidatorStrategy(nil), input.Validators...)
+	out.Slots = make([]types.SlotStrategy, len(input.Slots))
+	for i, v := range input.Slots {
+		out.Slots[i] = v
+		out.Slots[i].Actions = map[string]string{}
+		for k, a := range v.Actions {
+			out.Slots[i].Actions[k] = a
 		}
 	}
+	return &out
+}
 
-	parsed, err := slotstrategy.ParseToInternalSlotStrategy(s, strategy.Slots)
+func (s *Server) UpdateStrategy(strategy types.Strategy) error {
+	s.updateMu.Lock()
+	defer s.updateMu.Unlock()
+	strategy = *cloneStrategy(&strategy)
+	check := strategy.Uid != ""
+	if check && dbmodel.GetStrategyByUUID(strategy.Uid) != nil {
+		return errors.New("strategy already exists")
+	}
+	next := s.GetStrategy()
+	if strategy.Category == "ai-selfish" {
+		var err error
+		next, err = mergeSelfish(next, strategy, s.minMaliciousIdx, s.maxMaliciousIdx, common.CurrentSlot())
+		if err != nil {
+			return err
+		}
+	} else {
+		if strategy.Category == "ai" {
+			kept := make([]types.SlotStrategy, 0, len(next.Slots))
+			for _, v := range next.Slots {
+				slot, err := strconv.ParseInt(v.Slot, 10, 64)
+				if err != nil || slot >= common.CurrentSlot() {
+					kept = append(kept, v)
+				}
+			}
+			next.Slots = kept
+		}
+		for _, v := range strategy.Slots {
+			found := false
+			for i, old := range next.Slots {
+				if old.Slot == v.Slot {
+					if old.Level <= v.Level {
+						next.Slots[i] = v
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				next.Slots = append(next.Slots, v)
+			}
+		}
+
+	}
+	next.Uid = strategy.Uid
+	next.Category = strategy.Category
+	parsed, err := slotstrategy.ParseToInternalSlotStrategy(s, next.Slots)
 	if err != nil {
-		log.WithError(err).Error("parse strategy failed")
 		return err
 	}
-	for _, v := range parsed {
-		replaced := false
-		for _, vi := range s.internal {
-			if vi.Slot.StrValue() == v.Slot.StrValue() && vi.Level <= v.Level {
-				// replace actions
-				vi.Actions = v.Actions
-				replaced = true
-				break
+	oldUIDs := map[string]string{}
+	for _, rule := range s.GetInternalSlotStrategy() {
+		oldUIDs[rule.Slot.StrValue()] = rule.UID
+	}
+	for _, rule := range parsed {
+		rule.UID = oldUIDs[rule.Slot.StrValue()]
+		for _, updated := range strategy.Slots {
+			if updated.Slot == rule.Slot.StrValue() && updated.Level == rule.Level {
+				rule.UID = strategy.Uid
 			}
 		}
-		if !replaced {
-			s.internal = append(s.internal, v)
-		}
 	}
-	// dump internal strategy
-	//for _, v := range s.internal {
-	//	log.WithFields(log.Fields{
-	//		"slot":  v.Slot.StrValue(),
-	//		"level": v.Level,
-	//	}).Debug("internal strategy slot")
-	//	for k, action := range v.Actions {
-	//		log.WithFields(log.Fields{
-	//			"slot":       v.Slot.StrValue(),
-	//			"level":      v.Level,
-	//			"checkpoint": k,
-	//			"action":     action.Name(),
-	//		}).Debug("internal strategy action")
-	//
-	//	}
-	//}
-
-	for _, v := range strategy.Slots {
-		replaced := false
-		for _, vi := range s.strategy.Slots {
-			if v.Slot == vi.Slot && vi.Level <= v.Level {
-				vi.Actions = v.Actions
-				replaced = true
-				break
-			}
-		}
-		if !replaced {
-			s.strategy.Slots = append(s.strategy.Slots, v)
-		}
+	if strategy.Category == "ai-selfish" && int64(strategy.Validators[0].AttackerStartSlot) <= common.CurrentSlot() {
+		return errors.New("selfish target expired during strategy preparation")
 	}
-	s.mux.Lock()
-	defer s.mux.Unlock()
-	// not update validators, you can set it at initial time.
-	//s.strategy.Validators = strategy.Validators
-	log.WithFields(log.Fields{
-		"strategy": s.strategy,
-		"check":    check,
-	}).Trace("goto check strategy")
-
+	s.strategyMu.Lock()
+	s.strategy = next
+	s.internal = parsed
+	s.strategyMu.Unlock()
+	s.recordInstalled(strategy)
 	dbmodel.InsertNewStrategy(&strategy)
-
 	if check && s.config.EnableFeedback {
-		s.historyStrategy.Add(strategy.Uid, HistoryStrategy{
-			Strategy: strategy,
-		})
-		s.feedBacker.AddNewStrategy(strategy.Uid, strategy, parsed)
+		s.mux.Lock()
+		s.historyStrategy.Add(strategy.Uid, HistoryStrategy{Strategy: strategy})
+		s.mux.Unlock()
+		newParsed, err := slotstrategy.ParseToInternalSlotStrategy(s, strategy.Slots)
+		if err != nil {
+			return err
+		}
+		s.feedBacker.AddNewStrategy(strategy.Uid, strategy, newParsed)
 	}
-
 	return nil
 }
 
 func (s *Server) GetSlotStartTime(slot int) (int64, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
 	key := fmt.Sprintf("slot_start_time_%d", slot)
 	if v, ok := s.cache.Get(key); ok {
 		return v.(int64), true
@@ -575,6 +599,8 @@ func (s *Server) GetSlotStartTime(slot int) (int64, bool) {
 }
 
 func (s *Server) SetSlotStartTime(slot int, time int64) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
 	key := fmt.Sprintf("slot_start_time_%d", slot)
 	if _, ok := s.cache.Get(key); !ok {
 		s.cache.Add(key, time)

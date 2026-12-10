@@ -41,6 +41,10 @@ func (s *OpenAPI) startHttp(port int) {
 	// 创建v1组
 	v1 := router.Group("/v1")
 	{
+		if ai, ok := s.backend.(types.AIObservationBackend); ok {
+			v1.GET("/ai/observation", func(c *gin.Context) { c.Data(200, "application/json", ai.AIObservation()) })
+			v1.GET("/ai/status", func(c *gin.Context) { c.JSON(200, ai.AIStatus()) })
+		}
 		// 在v1这个分组下，注册路由
 		v1.GET("/duties/:epoch", apiHandler{backend: s.backend}.GetDutiesByEpoch)
 		v1.GET("/reward/:epoch", apiHandler{backend: s.backend}.GetRewardByEpoch)

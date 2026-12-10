@@ -1,0 +1,76 @@
+# 1863：16 个独立 AI attacker-service
+
+使用原生 Docker 启动独立的新测试链，包含 16 个节点及 16 个验证者。每个节点独占一个 attacker-service，策略为 `ai`；slot 为 6 秒，epoch 为 16 个 slot。使用 `bf_workspace/v5` 的原始 genesis 工作流，不依赖 ethereum-package。旧基线及滚动迁移尝试的容器已停止，数据保留；当前运行网络为 `attacker-ai16-20261210`，容器前缀 `bfai16-20261210`。
+
+服务地址为 `http://10.186.18.141:19100` 到 `http://10.186.18.156:19100`，可从 1863 宿主机访问。它们分别控制验证者索引 0–15。每个服务连接本节点的 beacon/geth，使用独立数据库 project ID 和观测目录。服务另外连接出口网络，以便访问模型接口。
+
+## 配置模型
+
+1863 上的目录：`/root/tscel/test-runs/attacker-ai16-20261210`。
+
+分别编辑 `env/node-01.env` 到 `env/node-16.env`：
+
+```dotenv
+AI_BASE_URL=https://your-provider.example/v1
+AI_API_KEY=your-api-key
+AI_TOKEN=
+AI_MODEL=your-model-name
+AI_ROUND_SLOTS=16
+AI_REQUEST_TIMEOUT_SECONDS=45
+AI_MAX_TOKENS=2048
+```
+
+协议为 OpenAI 兼容的 **Chat Completions**：`POST {AI_BASE_URL}/chat/completions`，请求包含 `model`、`messages`、`max_tokens`、`stream:false`。也接受以 `/chat/completions` 结尾的完整 URL。服务不固定供应商和模型，不依赖某家 SDK；供应商的原生非兼容协议需要适配器。
+
+`AI_API_KEY` 与 `AI_TOKEN` 二选一，前者优先，统一发送 `Authorization: Bearer …`。本地无鉴权接口可以都留空。也兼容旧变量 `OPENAI_BASE_URL`、`OPENAI_API_KEY`、`LLM_MODEL`。配置与日志不输出凭据。
+
+编辑 env 文件后需要重建对应服务以载入新环境，单纯 `docker restart` 不会更新环境变量：
+
+```sh
+cd /root/tscel/test-runs/attacker-ai16-20261210
+python3 manage.py reload --node 1
+# 重载全部 16 个服务：
+python3 manage.py reload
+python3 manage.py status
+```
+
+`reload` 只重建 attacker-service，保留其数据和节点进程。配置缺失时显示 `waiting_for_configuration`，继续采集观测，保持正常节点行为，不发送模型请求。配置错误、模型超时或输出校验失败不会安装新策略。
+
+## 每轮输入与结果
+
+默认每个 epoch 请求一次，为下一 epoch 的 16 个 slot 生成策略。`AI_ROUND_SLOTS` 可设为 1–16；轮次按 genesis 对齐。窗口开始前未返回的结果会被丢弃，因此短轮次需要模型低延迟。请求包含：
+
+- `observation`：节点/验证者身份、链时间配置、head slot/epoch/root、区块及收益数据。
+- `observation.latest_block.node_receipt`：节点记录的纳秒级时间、距 slot 开始的毫秒数、来源 `gossip` 或 `block_processing`。后者包含本节点提议或同步进入区块处理的情况。缺失则为 `null`，与服务查询时间 `observed_at` 区分。
+- `observation.latest_block.attestations`：区块中的原始投票，包含 aggregation bits、slot、committee index、投票 head、source/target checkpoint 和签名。
+- `observation.earnings`：自己的实际余额、当前 epoch 已入账的 proposer/sync committee 收益，以及按当前 participation flags 计算的待结算 attestation 净收益估算。金额均为十进制字符串，单位 gwei。
+- `target_window`、`controlled_validator_index`、`previous_strategy`：目标 slot 范围、自身验证者及之前应用的策略。
+
+收益估算回答“如果本 epoch 的参与情况不再变化，净收益会是多少”。尚未投票可能暂时显示惩罚，后续投票纳入会改变结果；这不是已扣款。当前 epoch 的共识净收益估算为已知 proposer/sync 收益加待结算 attestation 估算，不包含执行层手续费/MEV、充值提款及独立 slash 惩罚。inactivity leak、inactive/slashed 或数据不完整时，相关估算为 `null` 并附原因。
+
+观测按区块根取块并沿 parent root 统计当前 epoch 收益。旧 Prysm 最新 state root 查询失败时，按 slot 取完整 Deneb state 并重新计算 SSZ root，与该区块 header 中的 state root 一致才使用。
+
+```sh
+curl http://10.186.18.141:19100/v1/ai/observation
+curl http://10.186.18.141:19100/v1/ai/status
+```
+
+每个服务的最新输入数据存于 `fresh/data/attacker-XX/ai/observation.json`。实际模型调用的完整结构化输入、返回文本、策略和状态存于同目录 `round-NNN.json`，循环保留 256 轮。API 凭据不写入审计文件。
+
+模型返回格式：
+
+```json
+{"slots":[{"slot":"1232","level":1,"actions":{"AttestBeforeBroadCast":"delayWithMilliSecond:500"}}]}
+```
+
+`{"slots":[]}` 表示正常行为。仅允许目标窗口内的数字 slot。当前支持正常/流程控制、最多两个 slot 的定时延迟、AttestAfterSign 的投票入池和存储、BlockBeforeSign 的池内投票打包。拒绝链式动作、脚本、进程退出和未支持的 hook/action 组合。允许列表见 `library/ai/block.go`，系统提示见 `library/ai/prompt.txt`。
+
+## 部署与验证
+
+`deploy.py` 和 `direct_base.py` 使用缓存镜像直接启动 Docker 容器。新链使用独立 subnet、P2P 身份、fork versions、chain ID 32383、genesis 和数据目录，避免与旧实验混合。`fresh/deployment.json` 记录 genesis 时间；`fresh/data/` 保存链数据。`verify.py` 检查 65 个运行容器、16 个验证者与独立服务的对应关系、真实接收时间、投票和收益字段、同步状态及一致的 finalized root。
+
+旧网络的滚动重启曾出现 Prysm 分支恢复异常，因此最终从新 genesis 启动并验证本实验。日常模型配置只需 `manage.py reload --node N`，无需重启 beacon/validator。旧实验目录及其数据库保留，未覆盖或删除。
+
+Prysm 改动仅在隔离的 v5 源码副本中应用：`patch_prysm.py <source-dir>`。`prysm-receipt.go.txt` 是放入 Prysm `attacker/receipt.go` 的源码。上报采用有界异步队列，不阻塞共识处理；队列满或网络异常可能丢失上报，此时 JSON 标为缺失。
+
+验证包括 Go HTTP 模拟模型测试和部署后的 `smoke_ai.py`：临时将节点 01 接入本机模拟接口，检查真实观测 JSON 进入请求及空策略成功应用，随后恢复原环境文件并确认重新等待配置。模拟接口不是真实 AI 模型；真实策略效果需配置供应商、凭据及模型后验证。

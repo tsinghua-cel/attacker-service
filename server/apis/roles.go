@@ -3,6 +3,7 @@ package apis
 import (
 	"fmt"
 	"github.com/tsinghua-cel/attacker-service/common"
+	"github.com/tsinghua-cel/attacker-service/types"
 )
 
 // RoleAPI offers and API for role operations.
@@ -38,4 +39,13 @@ func (s *AdminAPI) CommitReceivedAttestation(signedAttestDataBase64 string) erro
 	}
 	s.b.AddAttestToPool(0, "", signedAttestData)
 	return nil
+}
+
+func (s *AdminAPI) ReportBlockReceipt(receipt types.BlockReceipt) (bool, error) {
+	backend, ok := s.b.(types.AIObservationBackend)
+	if !ok {
+		return false, fmt.Errorf("receipt backend unavailable")
+	}
+	err := backend.RecordBlockReceipt(receipt)
+	return err == nil, err
 }

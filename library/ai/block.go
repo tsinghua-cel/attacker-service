@@ -1,121 +1,77 @@
 package aiattack
 
 import (
-	"context"
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"github.com/google/uuid"
-	log "github.com/sirupsen/logrus"
-	"github.com/tsinghua-cel/attacker-service/ai"
-	"github.com/tsinghua-cel/attacker-service/types"
-	"os"
-	"regexp"
+	"fmt"
+	"io"
+	"strconv"
 	"strings"
-	"time"
+
+	"github.com/google/uuid"
+	"github.com/tsinghua-cel/attacker-service/types"
 )
 
 //go:embed prompt.txt
 var prompt string
 
-var (
-	agent types.AISession
-)
-
-type Param struct {
-	Key   string `json:"key"`
-	Url   string `json:"url"`
-	Model string `json:"model"`
-}
-
-func initAgent(ctx context.Context) {
-	var param Param
-	param.Url = os.Getenv("OPENAI_BASE_URL")
-	param.Key = os.Getenv("OPENAI_API_KEY")
-	param.Model = os.Getenv("LLM_MODEL")
-	log.WithFields(log.Fields{
-		"param": param,
-		//"prompt": prompt,
-	}).Info("initAgent")
-
-	engine := ai.GetAI("openai", param.Key, param.Url)
-	if engine == nil {
-		log.Error("GetAI() failed")
-		return
-	} else {
-		agent = engine.NewSession(ctx, param.Model)
-	}
-}
-
-func getJson(content string) string {
-	content = strings.Replace(content, "```json", "", -1)
-	content = strings.Replace(content, "```", "", -1)
-	content = strings.Replace(content, "\n", "", -1)
+func parseStrategy(content string, start, end, seconds int64) (types.Strategy, error) {
 	content = strings.TrimSpace(content)
-	re := regexp.MustCompile("\\[.*\\]")
-	jsonStr := re.FindString(content)
-	return jsonStr
-}
-
-func firstStrategy() (types.Strategy, error) {
-	if agent == nil {
-		return types.Strategy{}, errors.New("agent is nil")
+	if strings.HasPrefix(content, "```json") && strings.HasSuffix(content, "```") {
+		content = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(content, "```json"), "```"))
 	}
-	for i := 0; i < 10; i++ {
-		if i > 0 {
-			time.Sleep(3 * time.Second)
-		}
-		content, err := agent.Ask(prompt)
-		if err != nil {
-			log.WithError(err).Error("agent.Ask() failed, retry")
-			continue
-		}
-		jsonStr := getJson(content)
-		if len(jsonStr) == 0 {
-			log.WithField("content", content).Error("getJson() failed")
-		} else {
-			log.WithField("jsonStr", jsonStr).Info("strategy content")
-		}
-		var s types.Strategy
-		if err = json.Unmarshal([]byte(jsonStr), &s.Slots); err != nil {
-			log.WithField("jsonstr", jsonStr).WithError(err).Error("json.Unmarshal() failed, retry")
-			continue
-		}
-		s.Uid = uuid.NewString()
-		log.WithField("strategy", s).Debug("first strategy success")
-		return s, nil
-
+	var result struct {
+		Slots *[]types.SlotStrategy `json:"slots"`
 	}
-	return types.Strategy{}, errors.New("first strategy failed")
-}
-
-func newStrategy(feedback string) (types.Strategy, error) {
-	if agent == nil {
-		return types.Strategy{}, errors.New("agent is nil")
+	d := json.NewDecoder(strings.NewReader(content))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&result); err != nil {
+		return types.Strategy{}, err
 	}
-	for i := 0; i < 10; i++ {
-		if i > 0 {
-			time.Sleep(3 * time.Second)
-		}
-		content, err := agent.Ask(feedback)
-		if err != nil {
-			log.WithError(err).Error("agent.Ask() failed retry")
-			continue
-		}
-		jsonStr := getJson(content)
-		if len(jsonStr) == 0 {
-			log.WithField("content", content).Error("getJson() failed")
-		} else {
-			log.WithField("jsonStr", jsonStr).Info("strategy content")
-		}
-		var s types.Strategy
-		if err = json.Unmarshal([]byte(jsonStr), &s.Slots); err != nil {
-			log.WithField("jsonstr", jsonStr).WithError(err).Error("json.Unmarshal() failed retry")
-			continue
-		}
-		s.Uid = uuid.NewString()
-		log.WithField("strategy", s).Debug("new strategy success")
-		return s, nil
+	if err := d.Decode(new(interface{})); err != io.EOF {
+		return types.Strategy{}, errors.New("trailing response data")
 	}
-	return types.Strategy{}, errors.New("new strategy failed")
+	if result.Slots == nil || int64(len(*result.Slots)) > end-start+1 {
+		return types.Strategy{}, errors.New("missing or excessive slots")
+	}
+	seen := map[int64]bool{}
+	for _, s := range *result.Slots {
+		slot, err := strconv.ParseInt(s.Slot, 10, 64)
+		if err != nil || slot < start || slot > end || seen[slot] {
+			return types.Strategy{}, errors.New("invalid, duplicate or out-of-window slot")
+		}
+		seen[slot] = true
+		if s.Level < 0 || s.Level > 100 {
+			return types.Strategy{}, errors.New("level must be 0..100")
+		}
+		for hook, action := range s.Actions {
+			if !types.CheckActionPointExist(hook) {
+				return types.Strategy{}, fmt.Errorf("unsupported hook %s", hook)
+			}
+			parts := strings.Split(action, ":")
+			valid := false
+			switch parts[0] {
+			case "null", "return", "continue", "abort", "skip", "delayToNextSlot":
+				valid = len(parts) == 1
+			case "delayWithSecond", "delayWithMilliSecond":
+				if len(parts) == 2 {
+					n, e := strconv.ParseInt(parts[1], 10, 64)
+					limit := 2 * seconds
+					if parts[0] == "delayWithMilliSecond" {
+						limit *= 1000
+					}
+					valid = e == nil && n >= 0 && n <= limit
+				}
+			case "addAttestToPool", "storeSignedAttest":
+				valid = len(parts) == 1 && hook == "AttestAfterSign"
+			case "packPooledAttest":
+				valid = len(parts) == 1 && hook == "BlockBeforeSign"
+			}
+			if !valid {
+				return types.Strategy{}, fmt.Errorf("unsupported action for %s", hook)
+			}
+		}
+	}
+	return types.Strategy{Uid: uuid.NewString(), Category: "ai", Slots: *result.Slots}, nil
 }

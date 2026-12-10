@@ -3,6 +3,7 @@ package library
 import (
 	"context"
 	aiattack "github.com/tsinghua-cel/attacker-service/library/ai"
+	aiselfish "github.com/tsinghua-cel/attacker-service/library/ai-selfish"
 	"github.com/tsinghua-cel/attacker-service/library/confuse"
 	"github.com/tsinghua-cel/attacker-service/library/exante"
 	"github.com/tsinghua-cel/attacker-service/library/ext_exante"
@@ -59,6 +60,7 @@ func Init() {
 	register(&ext_withholding.Instance{})
 
 	register(&aiattack.Instance{})
+	register(&aiselfish.Instance{})
 	register(&replay.Instance{})
 	register(&simple.Instance{})
 	register(&liveness.Instance{})

@@ -1,0 +1,8 @@
+调用方字段与执行约定（与上述策略目标配合使用）：
+- recent_slots 从旧到新，slot 为整数。blocks 可以包含竞争区块，canonical_at_observation 表示采样时是否位于本地链头的祖先链。node_receipt 为节点原始接收时间；null 表示未记录，不能以采集时间代替。
+- blocks[].votes 的 vote_slot 是投票自己的 slot；attesting_validator_indices 是按该分支委员会及 aggregation_bits 解码的验证者编号。head_root/source/target 是投票对象。null 和 unavailable_reason 表示未知，空数组表示确实没有包含投票。
+- earnings 是该观察 slot 实际采集的收益快照，包括采样时间、锚定 head_root/head_slot 和 validators 数组；未采样的历史 slot 不回填。金额为十进制 gwei 字符串。estimated_current_epoch_consensus_net_gwei 是本 epoch 的累计估计，不能跨 slot 相加；balance_gwei 是余额，不是本轮收益。明确排除的执行层费用、运行成本等不能当作已测量的零值。
+- self_behavior 中 strategy_installed 仅说明规则安装；hook_started/hook_returned 说明执行器进入/返回动作，command 为执行器返回命令（0=正常继续，1=继续，2=终止本次提交，8=更新数据）。它们不证明投票或区块有效、被广播或被链收录。没有执行记录不等于没有履行职责。
+- available_actions 是本次执行器的完整允许目录，覆盖默认目录。当前 rePackAttestation 未实现，禁止输出；只接受列出的 Hook—动作组合。
+- 每个请求只决定 target_slot 一条规则；目标 slot 由调用方留出模型响应时间，未必紧接 current_slot。过期输出会被丢弃。actions:{} 明确完整替换该目标 slot 的旧动作。
+- 只返回提示词定义的 uid、slots、validator 三个字段，无 category、分析字段、Markdown 或说明文字。

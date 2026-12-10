@@ -1,0 +1,140 @@
+package aiselfish
+
+import (
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strconv"
+	"strings"
+
+	"github.com/tsinghua-cel/attacker-service/types"
+)
+
+//go:embed prompt.txt
+var policyPrompt string
+
+//go:embed protocol.txt
+var protocolPrompt string
+
+func systemPrompt() string {
+	return strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
+}
+
+type decisionInput struct {
+	RequestID  string                 `json:"request_id"`
+	Self       int                    `json:"self_validator_index"`
+	Current    int64                  `json:"current_slot"`
+	Target     int64                  `json:"target_slot"`
+	Level      int                    `json:"strategy_level"`
+	Network    json.RawMessage        `json:"network"`
+	Recent     json.RawMessage        `json:"recent_slots"`
+	Available  map[string]interface{} `json:"available_actions"`
+	KnownRoots map[int64]string       `json:"-"`
+	MaxDelay   int64                  `json:"-"`
+}
+
+var hookActions = map[string][]string{
+	"AttestBeforeSign":      {"null", "delayWithSecond", "modifyAttestHead", "modifyAttestSource", "modifyAttestTarget"},
+	"AttestAfterSign":       {"null", "delayWithSecond", "storeSignedAttest", "addAttestToPool"},
+	"AttestBeforePropose":   {"null", "delayWithSecond", "return"},
+	"AttestBeforeBroadCast": {"null", "delayWithSecond"},
+	"BlockBeforeSign":       {"null", "delayWithSecond", "packPooledAttest"},
+	"BlockBeforePropose":    {"null", "delayWithSecond", "return"},
+	"BlockBeforeBroadCast":  {"null", "delayWithSecond"},
+	"BlockGetNewParentRoot": {"null", "modifyParentRoot"},
+}
+
+func actionCatalog(maxDelay int64, roots map[int64]string) map[string]interface{} {
+	return map[string]interface{}{
+		"hooks":               hookActions,
+		"delayWithSecond":     map[string]interface{}{"parameter": "N: integer seconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay},
+		"root_selectors":      map[string]interface{}{"parameter": "S: observed canonical absolute block slot from this map; executor resolves by slot again, never an arbitrary root", "observed_slots": roots, "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
+		"unsupported_actions": []string{"rePackAttestation"},
+	}
+}
+
+func parseStrategy(content string, input decisionInput) (types.Strategy, error) {
+	var result struct {
+		UID   string `json:"uid"`
+		Slots []struct {
+			Slot    string            `json:"slot"`
+			Level   *int              `json:"level"`
+			Actions map[string]string `json:"actions"`
+		} `json:"slots"`
+		Validators []struct {
+			Index *int   `json:"validator_index"`
+			Start *int64 `json:"attacker_start_slot"`
+			End   *int64 `json:"attacker_end_slot"`
+		} `json:"validator"`
+	}
+	d := json.NewDecoder(strings.NewReader(content))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&result); err != nil {
+		return types.Strategy{}, err
+	}
+	if err := d.Decode(new(interface{})); err != io.EOF {
+		return types.Strategy{}, errors.New("trailing response data")
+	}
+	if result.UID != input.RequestID || result.UID == "" || len(result.Slots) != 1 || len(result.Validators) != 1 {
+		return types.Strategy{}, errors.New("response must echo request_id with exactly one slot and one validator")
+	}
+	rule, v := result.Slots[0], result.Validators[0]
+	if rule.Slot != strconv.FormatInt(input.Target, 10) || rule.Level == nil || *rule.Level != input.Level || rule.Actions == nil {
+		return types.Strategy{}, errors.New("target slot, level or actions missing/mismatched")
+	}
+	if v.Index == nil || *v.Index != input.Self || v.Start == nil || v.End == nil || *v.Start != input.Target || *v.End != input.Target {
+		return types.Strategy{}, errors.New("validator scope must be self at the single target slot")
+	}
+	for hook, action := range rule.Actions {
+		parts := strings.Split(action, ":")
+		allowed := false
+		for _, name := range hookActions[hook] {
+			if parts[0] == name {
+				allowed = true
+			}
+		}
+		if !allowed {
+			return types.Strategy{}, fmt.Errorf("unsupported hook/action pair: %s", hook)
+		}
+		if parts[0] == "delayWithSecond" || strings.HasPrefix(parts[0], "modify") {
+			if len(parts) != 2 {
+				return types.Strategy{}, errors.New("action requires one explicit integer parameter")
+			}
+			n, err := strconv.ParseInt(parts[1], 10, 64)
+			if err != nil || n < 0 || strconv.FormatInt(n, 10) != parts[1] {
+				return types.Strategy{}, errors.New("invalid action parameter")
+			}
+			if parts[0] == "delayWithSecond" {
+				if n > input.MaxDelay {
+					return types.Strategy{}, errors.New("delay exceeds advertised bound")
+				}
+			} else {
+				if _, ok := input.KnownRoots[n]; !ok || n > input.Current {
+					return types.Strategy{}, errors.New("root selector references unknown or future block slot")
+				}
+			}
+		} else if len(parts) != 1 {
+			return types.Strategy{}, errors.New("unexpected action parameter")
+		}
+	}
+	return types.Strategy{Uid: result.UID, Category: "ai-selfish", Slots: []types.SlotStrategy{{Slot: rule.Slot, Level: *rule.Level, Actions: rule.Actions}}, Validators: []types.ValidatorStrategy{{ValidatorIndex: *v.Index, AttackerStartSlot: int(*v.Start), AttackerEndSlot: int(*v.End)}}}, nil
+}
+
+// A slot selector may resolve differently after a reorg. Refuse a now-unseen
+// root instead of silently executing a decision against different input data.
+func checkSelectedRoots(s types.Strategy, input decisionInput, backend types.ServiceBackend) error {
+	for _, action := range s.Slots[0].Actions {
+		p := strings.Split(action, ":")
+		if !strings.HasPrefix(p[0], "modify") {
+			continue
+		}
+		slot, _ := strconv.ParseInt(p[1], 10, 64)
+		root, err := backend.GetSlotRoot(slot)
+		if err != nil || !strings.EqualFold(strings.TrimPrefix(root, "0x"), strings.TrimPrefix(input.KnownRoots[slot], "0x")) {
+			return errors.New("selected root is no longer queryable or changed since observation")
+		}
+	}
+	return nil
+}

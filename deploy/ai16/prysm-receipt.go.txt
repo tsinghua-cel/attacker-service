@@ -1,0 +1,41 @@
+package attacker
+
+import (
+ "bytes"
+ "encoding/json"
+ "fmt"
+ "io"
+ "net/http"
+ "os"
+ "sync"
+ "time"
+)
+
+type blockReceipt struct {
+ Slot uint64 `json:"slot"`
+ Root string `json:"block_root"`
+ ReceivedAt int64 `json:"received_at_unix_nano,string"`
+ Source string `json:"source"`
+}
+var receiptOnce sync.Once
+var receiptQueue chan blockReceipt
+
+// ReportBlockReceipt never blocks gossip validation or block processing. The time
+// is captured at the caller's entry point, before validation/strategy delays.
+func ReportBlockReceipt(slot uint64, root [32]byte, at time.Time, source string) {
+ receiptOnce.Do(func(){
+  endpoint:=os.Getenv("ATTACKER_SERVICE_URL")
+  if endpoint=="" {return}
+  receiptQueue=make(chan blockReceipt,512)
+  go func(){
+   client:=&http.Client{Timeout:2*time.Second}
+   for r:=range receiptQueue {
+    data,_:=json.Marshal(map[string]interface{}{"jsonrpc":"2.0","id":1,"method":"admin_reportBlockReceipt","params":[]blockReceipt{r}})
+    resp,err:=client.Post(endpoint,"application/json",bytes.NewReader(data))
+    if err==nil {io.Copy(io.Discard,io.LimitReader(resp.Body,4096));resp.Body.Close()}
+   }
+  }()
+ })
+ if receiptQueue==nil{return}
+ select {case receiptQueue<-blockReceipt{slot,fmt.Sprintf("0x%x",root),at.UnixNano(),source}:default:}
+}

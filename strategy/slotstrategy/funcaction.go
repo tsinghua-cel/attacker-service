@@ -763,7 +763,8 @@ func GetFunctionAction(backend types.ServiceBackend, actions string) (ActionDo, 
 				return r
 			}
 
-			r.Result = newRoot
+			// The Prysm parent-root hook decodes unprefixed hexadecimal.
+			r.Result = strings.TrimPrefix(newRoot, "0x")
 			return r
 		}, nil
 	default:

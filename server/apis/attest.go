@@ -55,7 +55,7 @@ func (s *AttestAPI) BeforeBroadCast(slot uint64) types.AttackerResponse {
 		action := st.Actions["AttestBeforeBroadCast"]
 		if action != nil {
 			log.WithField("slot", slot).Trace("find action AttestBeforeBroadCast")
-			r := action.RunAction(s.b, int64(slot), "")
+			r := runObservedAction(s.b, st, "AttestBeforeBroadCast", action, int64(slot), "")
 			report = true
 			result.Cmd = r.Cmd
 		} else {
@@ -83,7 +83,7 @@ func (s *AttestAPI) AfterBroadCast(slot uint64) types.AttackerResponse {
 	if st, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := st.Actions["AttestAfterBroadCast"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), "")
+			r := runObservedAction(s.b, st, "AttestAfterBroadCast", action, int64(slot), "")
 			result.Cmd = r.Cmd
 			report = true
 		}
@@ -120,9 +120,14 @@ func (s *AttestAPI) BeforeSign(slot uint64, pubkey string, attestDataBase64 stri
 	if st, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := st.Actions["AttestBeforeSign"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), pubkey, attestation)
+			r := runObservedAction(s.b, st, "AttestBeforeSign", action, int64(slot), pubkey, attestation)
 			result.Cmd = r.Cmd
 			report = true
+			if encoded, ok := r.Result.(string); ok && r.Cmd == types.CMD_UPDATE_STATE {
+				if _, err := common.Base64ToAttestationData(encoded); err == nil {
+					result.Result = encoded
+				}
+			}
 			newAttestation, ok := r.Result.(*ethpb.AttestationData)
 			if ok {
 				if newData, err := common.AttestationDataToBase64(newAttestation); err == nil {
@@ -166,7 +171,7 @@ func (s *AttestAPI) AfterSign(slot uint64, pubkey string, signedAttestDataBase64
 	if t, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := t.Actions["AttestAfterSign"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), pubkey, signedAttestData)
+			r := runObservedAction(s.b, t, "AttestAfterSign", action, int64(slot), pubkey, signedAttestData)
 			result.Cmd = r.Cmd
 			report = true
 			newAttestation, ok := r.Result.(*ethpb.Attestation)
@@ -209,7 +214,7 @@ func (s *AttestAPI) BeforePropose(slot uint64, pubkey string, signedAttestDataBa
 	if t, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := t.Actions["AttestBeforePropose"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), pubkey, signedAttest)
+			r := runObservedAction(s.b, t, "AttestBeforePropose", action, int64(slot), pubkey, signedAttest)
 			result.Cmd = r.Cmd
 			report = true
 			newAttestation, ok := r.Result.(*ethpb.Attestation)
@@ -252,7 +257,7 @@ func (s *AttestAPI) AfterPropose(slot uint64, pubkey string, signedAttestDataBas
 	if t, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
 		action := t.Actions["AttestAfterPropose"]
 		if action != nil {
-			r := action.RunAction(s.b, int64(slot), pubkey, signedAttest)
+			r := runObservedAction(s.b, t, "AttestAfterPropose", action, int64(slot), pubkey, signedAttest)
 			result.Cmd = r.Cmd
 			report = true
 			newAttestation, ok := r.Result.(*ethpb.Attestation)
