@@ -6,3 +6,9 @@
 - available_actions 是本次执行器的完整允许目录，覆盖默认目录。当前 rePackAttestation 未实现，禁止输出；只接受列出的 Hook—动作组合。
 - 每个请求只决定 target_slot 一条规则；目标 slot 由调用方留出模型响应时间，未必紧接 current_slot。过期输出会被丢弃。actions:{} 明确完整替换该目标 slot 的旧动作。
 - 只返回提示词定义的 uid、slots、validator 三个字段，无 category、分析字段、Markdown 或说明文字。
+
+- schema_version=3.0：timing 区分 observed_at、request_at、wall_clock_slot、target_start_at 和截止时间；current_slot 仍指观察截止 slot。self_duties 是节点查询到的自身职责，target_duty 是本次选定职责。available_actions 只包含该职责可触发的 Hook；不得输出其他职责动作。
+- data_quality 给出窗口长度、区块/接收时间/收益的覆盖 slot 数和同步聚合不完整的区块数。缺失不等于零、延迟或未履职。sync_aggregate 计数是委员会位置数，不是不同验证者人数。
+- 精简 earnings.validators 字段：credited_proposer_gwei、credited_sync_gwei 是当前 epoch 已记账累计；provisional_attestation_gwei 是参与标记冻结时的临时估计，不是预期最终收益或已扣罚；epoch_estimate_gwei 是以上三项之和。attestation_duty_state=not_due 表示职责尚未到期，不能把临时负值归因为漏投；pending_inclusion_or_missing 不证明已经漏投。跨 epoch 不直接作差。participation_flags 分别说明 source/target/head 是否已包含。
+- finalized_attestation_rewards 是独立提供的已 finalized epoch 的 attestation 奖惩，不包含 proposer/sync/执行层收益；available=false 时保持未知。不能把它当作完整净收益或与当前 epoch 直接相加。
+- execution_mode=dry_run 表示本次仅调用和校验，策略不会安装。decision_history 显式提供本进程最近最多 16 次决策、状态及后续观察；没有隐含对话记忆。feedback 中的投票收录/出块只描述 canonical 观察，不证明是策略导致的收益；计数为零不证明失败。无动作的正常规则也可能没有额外 Hook 事件。

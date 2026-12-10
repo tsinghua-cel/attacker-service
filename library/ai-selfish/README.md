@@ -22,7 +22,7 @@ go build -o build/bin/attacker ./cmd/attacker
 
 ## 调度和输出
 
-默认每个 slot 尝试启动一轮，串行请求模型，不等待旧的 reward feedback。慢模型会降低实际决策频率，不追补已错过的轮次。
+默认每个 slot 检查一次自身职责，仅在目标职责前的 lead 个 slot 发起决策，同一目标不重复调用。串行请求模型；没有合适职责时等待，慢请求错过的职责不追补。下一轮显式携带本进程最近最多 16 次决策及可观察执行反馈。
 
 | 环境变量 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -36,6 +36,9 @@ go build -o build/bin/attacker ./cmd/attacker
 | `AI_REASONING_EFFORT` | 不传 | 供应商支持时可设为 `low` 等值 |
 | `AI_MAX_ROUNDS` | `0`（不限） | 最多调用多少轮；失败也计数，达到后状态为 `completed`，进程继续采集 |
 | `AI_WARMUP_SLOTS` | `0` | 模型首次请求前等待的 slot 数，验收设为 4，给新区块接收时间和收益采样留出时间 |
+| `AI_MIN_HISTORY_SLOTS` | `32` | 至少积累多少个实际收益采样 slot 才允许请求，0–32；接收时间缺失另在 data_quality 中披露 |
+| `AI_MAX_RUNTIME_SECONDS` | `0` | 从策略进程启动起的运行时限，含预热；正值最多 1740 秒，达到后停止模型循环 |
+| `AI_STOP_AT_UNIX` | 无 | 实验绝对截止时间，重启不会延长；与运行时限取更早者 |
 | `AI_DRY_RUN` | `false` | `true` 时调用真实模型并校验响应，记录 `validated`，不安装规则 |
 
 提供完整 JSON，即使不采取特殊动作，也必须返回目标 slot 的 `actions: {}`。只接受 `uid`、`slots`、`validator`，且 uid 必须等于 request_id；只允许一个目标 slot、一条自身验证者记录、指定 level 和目录内动作。`slots: []`、错误范围、未知/未来 root、越界延迟、Markdown 围栏及额外字段均拒绝。
@@ -64,3 +67,23 @@ go build -o build/bin/attacker ./cmd/attacker
 # 只看每轮结构化输入、模型返回和结果
  jq '{agent_id, started_at, input, output, status}' /data/ai/agent-rounds.jsonl
 ```
+
+## 职责驱动的 v3 输入与限时测试
+
+输入新增 `schema_version=3.0`、`timing`、`self_duties`、`target_duty`、`data_quality`、`execution_mode`、`decision_history` 和 `finalized_attestation_rewards`。自身职责查询与采集 head 保持一致，head 变化时不发布该次职责；模型返回后再次验证新鲜职责。同一目标只请求一次，只允许该目标职责对应的 Hook。下一 epoch 的某类职责查询失败时显式标记未知，不伪造职责。
+
+模型输入仅保留与收益相关的 12 项链常量。逐 slot 收益保留所有验证者的余额、epoch、已记账 proposer/sync 值、临时 attestation 值、累计估计及职责状态；收益估计字段名精简为 `epoch_estimate_gwei`。每个 slot 原始详细数据仍在完整 observation 中；已发给模型的精简输入保存在 JSONL。已 finalized 的 attestation 奖励单独提供，不代表完整净收益。查询 epoch 不晚于 finalized checkpoint epoch 减 2，并要求奖励 API 自身返回 finalized=true；API 不确认时 available=false，不把 checkpoint 的 finality 错套到该 epoch 的奖励。`not_due` 不表示漏投；epoch 切换不直接差分累计估计。
+
+`decision_history` 只保存当前服务进程内最近 16 次决策，重启不会自动恢复模型记忆。反馈包括 dry-run/未安装/尚未到目标的状态、实际 Hook 返回及 canonical 投票收录/出块计数；不声称因果收益归因。空动作可能没有额外 Hook 事件，零收录计数也不证明失败。
+
+1863 的限时实验工具：
+
+```sh
+python3 bounded_test.py start --mode dry_run --duration 600 --rounds 2 --binary /path/to/new/attacker
+python3 bounded_test.py watch
+# dry-run 验收后，再启动独立的真实安装实验
+python3 bounded_test.py start --mode apply --duration 600 --rounds 2
+python3 bounded_test.py watch
+```
+
+工具给 16 个服务设置同一绝对截止时间和每服务轮数上限，不改变各节点 API key。到期仅结束策略生成，链节点和观察采集继续运行；已经安装的单 slot 规则在其目标 slot 生效，不能以停止生成代替撤销已有规则。实验最长允许 1740 秒，所有日志继续追加到各 agent 独立文件。实验报告位于 `model-check/ai-opt-*/verification.json`。

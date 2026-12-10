@@ -26,7 +26,11 @@ type roundBackend struct {
 }
 
 func (b *roundBackend) AIObservation() json.RawMessage {
-	d, _ := json.Marshal(map[string]interface{}{"current_slot": common.CurrentSlot(), "observed_at": time.Now().UTC(), "network": map[string]int{"seconds_per_slot": 6, "slots_per_epoch": 16}, "recent_slots": []map[string]interface{}{{"slot": common.CurrentSlot(), "blocks": []interface{}{}, "earnings": nil}}})
+	duties := types.AISchedule{Opportunities: []types.AIDuty{}}
+	for n := int64(1); n <= 16; n++ {
+		duties.Opportunities = append(duties.Opportunities, types.AIDuty{Slot: common.CurrentSlot() + n, Roles: []string{"attester", "proposer"}})
+	}
+	d, _ := json.Marshal(map[string]interface{}{"self_duties": duties, "current_slot": common.CurrentSlot(), "observed_at": time.Now().UTC(), "network": map[string]int{"seconds_per_slot": 6, "slots_per_epoch": 16}, "recent_slots": []map[string]interface{}{{"slot": common.CurrentSlot(), "blocks": []interface{}{}, "earnings": nil}}})
 	return d
 }
 func (b *roundBackend) AIStatus() types.AIStatus                  { b.mu.Lock(); defer b.mu.Unlock(); return b.status }
@@ -45,10 +49,13 @@ func (a roundAttacker) GetBackend() types.ServiceBackend      { return a.b }
 func (a roundAttacker) GetChainBaseInfo() types.ChainBaseInfo { return a.chain }
 func (a roundAttacker) UpdateStrategy(s types.Strategy) error { return a.b.UpdateStrategy(s) }
 func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
+	t.Setenv("AI_MIN_HISTORY_SLOTS", "0")
+	t.Setenv("AI_MAX_RUNTIME_SECONDS", "0")
 	t.Setenv("AI_WARMUP_SLOTS", "0")
 	t.Setenv("AI_MAX_ROUNDS", "0")
 	t.Setenv("AI_DRY_RUN", "false")
 	windows := make(chan int64, 4)
+	var roundCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct{ Messages []struct{ Content string } }
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -64,6 +71,12 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 		}
 		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.Recent) == 0 {
 			t.Error("wrong single-slot input")
+		}
+		if input.TargetDuty.Slot != input.Target || len(input.TargetDuty.Roles) == 0 || input.Timing == nil {
+			t.Error("missing duty/timing context")
+		}
+		if roundCalls.Add(1) > 1 && len(input.History) == 0 {
+			t.Error("previous decision not supplied")
 		}
 		windows <- input.Target
 		response := map[string]interface{}{"uid": input.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(input.Target, 10), Level: input.Level, Actions: map[string]string{}}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: input.Self, AttackerStartSlot: int(input.Target), AttackerEndSlot: int(input.Target)}}}
@@ -137,6 +150,8 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			defer srv.Close()
 			t.Setenv("AI_BASE_URL", srv.URL)
 			t.Setenv("AI_MODEL", "test-only")
+			t.Setenv("AI_MIN_HISTORY_SLOTS", "0")
+			t.Setenv("AI_MAX_RUNTIME_SECONDS", "0")
 			t.Setenv("AI_WARMUP_SLOTS", "0")
 			t.Setenv("AI_MAX_ROUNDS", "1")
 			t.Setenv("AI_DRY_RUN", "true")

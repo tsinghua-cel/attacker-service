@@ -23,16 +23,25 @@ func systemPrompt() string {
 }
 
 type decisionInput struct {
-	RequestID  string                 `json:"request_id"`
-	Self       int                    `json:"self_validator_index"`
-	Current    int64                  `json:"current_slot"`
-	Target     int64                  `json:"target_slot"`
-	Level      int                    `json:"strategy_level"`
-	Network    json.RawMessage        `json:"network"`
-	Recent     json.RawMessage        `json:"recent_slots"`
-	Available  map[string]interface{} `json:"available_actions"`
-	KnownRoots map[int64]string       `json:"-"`
-	MaxDelay   int64                  `json:"-"`
+	SchemaVersion string                 `json:"schema_version"`
+	Timing        map[string]interface{} `json:"timing"`
+	DataQuality   coverage               `json:"data_quality"`
+	SelfDuties    types.AISchedule       `json:"self_duties"`
+	TargetDuty    types.AIDuty           `json:"target_duty"`
+	ExecutionMode string                 `json:"execution_mode"`
+	History       []pastDecision         `json:"decision_history"`
+	MemoryScope   string                 `json:"memory_scope"`
+	Finalized     json.RawMessage        `json:"finalized_attestation_rewards"`
+	RequestID     string                 `json:"request_id"`
+	Self          int                    `json:"self_validator_index"`
+	Current       int64                  `json:"current_slot"`
+	Target        int64                  `json:"target_slot"`
+	Level         int                    `json:"strategy_level"`
+	Network       json.RawMessage        `json:"network"`
+	Recent        json.RawMessage        `json:"recent_slots"`
+	Available     map[string]interface{} `json:"available_actions"`
+	KnownRoots    map[int64]string       `json:"-"`
+	MaxDelay      int64                  `json:"-"`
 }
 
 var hookActions = map[string][]string{
@@ -88,6 +97,10 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 		return types.Strategy{}, errors.New("validator scope must be self at the single target slot")
 	}
 	for hook, action := range rule.Actions {
+		if len(input.TargetDuty.Roles) > 0 && ((strings.HasPrefix(hook, "Attest") && !hasRole(input.TargetDuty.Roles, "attester")) || (strings.HasPrefix(hook, "Block") && !hasRole(input.TargetDuty.Roles, "proposer"))) {
+			return types.Strategy{}, errors.New("hook has no corresponding target duty")
+		}
+
 		parts := strings.Split(action, ":")
 		allowed := false
 		for _, name := range hookActions[hook] {

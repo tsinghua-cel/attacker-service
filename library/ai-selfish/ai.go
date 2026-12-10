@@ -31,6 +31,29 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		log.Error("AI observation backend unavailable")
 		return
 	}
+	runtimeLimit := 0
+	if n, e := strconv.Atoi(os.Getenv("AI_MAX_RUNTIME_SECONDS")); e == nil && n > 0 {
+		runtimeLimit = n
+		if runtimeLimit > 1740 {
+			runtimeLimit = 1740
+		}
+	}
+	if runtimeLimit > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(runtimeLimit)*time.Second)
+		defer cancel()
+	}
+	bounded := runtimeLimit > 0
+	if stopAt, e := strconv.ParseInt(os.Getenv("AI_STOP_AT_UNIX"), 10, 64); e == nil && stopAt > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, time.Unix(stopAt, 0))
+		defer cancel()
+		bounded = true
+	}
+	minHistory := 32
+	if n, e := strconv.Atoi(os.Getenv("AI_MIN_HISTORY_SLOTS")); e == nil && n >= 0 && n <= 32 {
+		minHistory = n
+	}
 	chain := p.Attacker.GetChainBaseInfo()
 	if p.MinValidatorIndex != p.MaxValidatorIndex || chain.SecondsPerSlot <= 0 || chain.SlotsPerEpoch <= 0 {
 		telemetry.SetAIStatus(types.AIStatus{State: "error", Error: "ai-selfish requires one validator and valid chain timing"})
@@ -55,9 +78,14 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 	completedRounds := 0
 	attempted := int64(-1)
 	lastUID := ""
+	targets := map[int64]bool{}
+	history := []pastDecision{}
 	for {
 		select {
 		case <-ctx.Done():
+			if bounded && ctx.Err() == context.DeadlineExceeded {
+				telemetry.SetAIStatus(types.AIStatus{State: "time_limit_reached", CompletedRounds: completedRounds, RoundLimit: roundLimit, DryRun: dryRun, LastAppliedUID: lastUID})
+			}
 			return
 		case <-ticker.C:
 		}
@@ -80,14 +108,21 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			continue
 		}
 		raw := telemetry.AIObservation()
-		var obs struct {
-			ObservedAt time.Time       `json:"observed_at"`
-			Current    *int64          `json:"current_slot"`
-			Network    json.RawMessage `json:"network"`
-			Recent     json.RawMessage `json:"recent_slots"`
-		}
+		var obs observationInput
 		if json.Unmarshal(raw, &obs) != nil || obs.Current == nil || len(obs.Recent) == 0 || string(obs.Recent) == "null" || len(obs.Network) == 0 || time.Since(obs.ObservedAt) > time.Duration(2*chain.SecondsPerSlot)*time.Second || obs.ObservedAt.After(time.Now().Add(time.Second)) || *obs.Current > now {
 			status.State = "waiting_for_observation"
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		compactNetwork, compactRecent, quality, compactErr := compactObservation(obs)
+		if compactErr != nil {
+			status.State = "waiting_for_observation"
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		if quality.WindowSlots < minHistory || quality.EarningsSlots < minHistory {
+			status.State = "waiting_for_history"
+			status.Error = fmt.Sprintf("earnings samples %d/%d", quality.EarningsSlots, minHistory)
 			telemetry.SetAIStatus(status)
 			continue
 		}
@@ -98,7 +133,13 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if n, e := strconv.ParseInt(os.Getenv("AI_TARGET_LEAD_SLOTS"), 10, 64); e == nil && n >= 1 && n <= 256 {
 			lead = n
 		}
-		start := now + lead
+		duty, ready := selectDuty(obs.Duties, now, lead, targets)
+		if !ready {
+			status.State = "waiting_for_duty"
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		start := duty.Slot
 		end := start
 		// A response must arrive before the target window, otherwise it is discarded.
 		deadline := time.Unix(chain.GenesisTime+start*int64(chain.SecondsPerSlot), 0).Add(-250 * time.Millisecond)
@@ -132,14 +173,32 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 				}
 			}
 		}
-		input := decisionInput{RequestID: uuid.NewString(), Self: p.MinValidatorIndex, Current: *obs.Current, Target: start, Level: level, Network: obs.Network, Recent: obs.Recent, KnownRoots: roots, MaxDelay: 2 * seconds}
-		input.Available = actionCatalog(input.MaxDelay, roots)
+		input := decisionInput{RequestID: uuid.NewString(), Self: p.MinValidatorIndex, Current: *obs.Current, Target: start, Level: level, Network: compactNetwork, Recent: compactRecent, KnownRoots: roots, MaxDelay: 2 * seconds}
+		input.SchemaVersion = "3.0"
+		input.TargetDuty = duty
+		input.SelfDuties = obs.Duties
+		input.DataQuality = quality
+		input.ExecutionMode = "apply"
+		if dryRun {
+			input.ExecutionMode = "dry_run"
+		}
+		input.History = decisionFeedback(history, obs.Recent, p.MinValidatorIndex, *obs.Current)
+		input.MemoryScope = "current service process; last 16 decisions; chain observations are not causal profit attribution"
+		input.Finalized = obs.Finalized
+		input.Timing = map[string]interface{}{"observed_at": obs.ObservedAt, "request_at": time.Now().UTC(), "wall_clock_slot": now, "observation_age_ms": time.Since(obs.ObservedAt).Milliseconds(), "target_start_at": time.Unix(chain.GenesisTime+start*seconds, 0).UTC(), "request_deadline": deadline, "provider_timeout_seconds": cfg.Timeout.Seconds()}
+		input.Available = dutyCatalog(input.MaxDelay, roots, duty)
 		data, err := json.Marshal(input)
 		if err != nil {
 			status.State = "error"
 			status.Error = "input serialization failed"
 			telemetry.SetAIStatus(status)
 			continue
+		}
+		targets[start] = true
+		for slot := range targets {
+			if slot < now-32 {
+				delete(targets, slot)
+			}
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
 		callStarted := time.Now()
@@ -153,6 +212,9 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		}
 		if err == nil {
 			err = checkSelectedRoots(strategy, input, backend)
+		}
+		if err == nil {
+			err = checkDutyStillKnown(telemetry.AIObservation(), duty, time.Now(), chain.SecondsPerSlot)
 		}
 		if err == nil && common.CurrentSlot() >= start {
 			err = fmt.Errorf("response missed target slot")
@@ -172,6 +234,14 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			lastUID = strategy.Uid
 			status.LastAppliedUID = lastUID
 			log.WithFields(log.Fields{"start_slot": start, "end_slot": end, "uid": lastUID}).Info("AI strategy applied")
+		}
+		actions := map[string]string{}
+		if len(strategy.Slots) > 0 {
+			actions = strategy.Slots[0].Actions
+		}
+		history = append(history, pastDecision{UID: input.RequestID, Target: start, Roles: duty.Roles, Actions: actions, State: status.State, Error: status.Error, DryRun: dryRun})
+		if len(history) > 16 {
+			history = history[len(history)-16:]
 		}
 		completedRounds++
 		status.CompletedRounds = completedRounds

@@ -31,7 +31,10 @@ type Block struct {
 	Message struct {
 		Header
 		Body struct {
-			Attestations []json.RawMessage `json:"attestations"`
+			Attestations  []json.RawMessage `json:"attestations"`
+			SyncAggregate struct {
+				Bits string `json:"sync_committee_bits"`
+			} `json:"sync_aggregate"`
 		} `json:"body"`
 	} `json:"message"`
 }
@@ -58,21 +61,23 @@ type credit struct {
 	All            map[int][2]int64
 }
 type Collector struct {
-	BaseURL, NodeID string
-	Index           int
-	Chain           types.ChainBaseInfo
-	Client          *http.Client
-	mu              sync.RWMutex
-	receipts        map[string]types.BlockReceipt
-	order           []string
-	snapshot        json.RawMessage
-	credits         map[string]credit // accessed only by Collect's single worker
-	spec            map[string]string
-	stateBySlot     bool
-	votes           map[string][]M
-	blocks          map[string]Block
-	samples         map[int64]M
-	behaviors       []types.AIBehavior
+	BaseURL, NodeID  string
+	Index            int
+	Chain            types.ChainBaseInfo
+	Client           *http.Client
+	mu               sync.RWMutex
+	receipts         map[string]types.BlockReceipt
+	order            []string
+	snapshot         json.RawMessage
+	credits          map[string]credit // accessed only by Collect's single worker
+	spec             map[string]string
+	stateBySlot      bool
+	votes            map[string][]M
+	blocks           map[string]Block
+	samples          map[int64]M
+	behaviors        []types.AIBehavior
+	attesterSlots    map[int]int64
+	finalizedRewards M
 }
 
 func New(base, node string, index int, chain types.ChainBaseInfo) *Collector {
@@ -114,6 +119,10 @@ func (c *Collector) Snapshot() json.RawMessage {
 	return append(json.RawMessage(nil), c.snapshot...)
 }
 func (c *Collector) request(ctx context.Context, path string, body interface{}, out interface{}) error {
+	_, err := c.requestFinality(ctx, path, body, out)
+	return err
+}
+func (c *Collector) requestFinality(ctx context.Context, path string, body interface{}, out interface{}) (bool, error) {
 	method := http.MethodGet
 	var payload []byte
 	if body != nil {
@@ -122,25 +131,26 @@ func (c *Collector) request(ctx context.Context, path string, body interface{}, 
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, bytes.NewReader(payload))
 	if err != nil {
-		return err
+		return false, err
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.Client.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
+		return false, fmt.Errorf("%s: HTTP %d", path, resp.StatusCode)
 	}
 	var envelope struct {
-		Data json.RawMessage `json:"data"`
+		Data      json.RawMessage `json:"data"`
+		Finalized bool            `json:"finalized"`
 	}
 	if err = json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(&envelope); err != nil {
-		return err
+		return false, err
 	}
-	return json.Unmarshal(envelope.Data, out)
+	return envelope.Finalized, json.Unmarshal(envelope.Data, out)
 }
 func number(s string) int64 { n, _ := strconv.ParseInt(s, 10, 64); return n }
 func str(n int64) string    { return strconv.FormatInt(n, 10) }
@@ -310,6 +320,10 @@ func (c *Collector) Collect(ctx context.Context) json.RawMessage {
 	} else if c.Index < 0 || c.Index >= len(state.Balances) || c.Index >= len(state.Validators) {
 		warnings = append(warnings, "own validator absent in anchored state")
 	} else {
+		schedule, slots := c.collectDuties(ctx, h.Header.Message, h.Root)
+		c.attesterSlots = slots
+		out["self_duties"] = schedule
+		out["finalized_attestation_rewards"] = c.finalizedAttestations(ctx, number(state.Finalized.Epoch))
 		earnings := M{"unit": "gwei", "validator_index": c.Index, "balance_gwei": state.Balances[c.Index], "effective_balance_gwei": state.Validators[c.Index].Effective, "current_epoch": epoch, "attestation_estimate": nil, "credited_current_epoch": nil, "estimated_current_epoch_consensus_net_gwei": nil, "excludes": []string{"execution-layer fees/MEV", "deposits and withdrawals", "slashing rewards and penalties outside proposer reward endpoint"}}
 		out["finalized_checkpoint"] = state.Finalized
 		estimate, err := EstimateAttestation(state, c.Index, epoch, c.spec)

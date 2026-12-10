@@ -51,6 +51,21 @@ func (c *Collector) allEarnings(s State, epoch int64, credits map[int][2]int64, 
 		} else {
 			row["credit_unavailable_reason"] = "incomplete reward API ancestry"
 		}
+		row["attestation_duty_slot"] = nil
+		row["attestation_duty_state"] = "unknown"
+		if slot, ok := c.attesterSlots[i]; ok {
+			row["attestation_duty_slot"] = slot
+			phase := "pending_inclusion_or_missing"
+			if slot > number(s.Slot) {
+				phase = "not_due"
+			} else if slot == number(s.Slot) {
+				phase = "due_now"
+			}
+			if i < len(s.Participation) && number(s.Participation[i])&7 == 7 {
+				phase = "included_all_flags"
+			}
+			row["attestation_duty_state"] = phase
+		}
 		rows = append(rows, row)
 	}
 	return rows
@@ -274,7 +289,7 @@ func (c *Collector) enrichHistory(ctx context.Context, out M, headRoot string, c
 				c.votes[root] = votes
 			}
 		}
-		block := M{"root": root, "parent_root": b.Message.Parent, "proposer_index": number(b.Message.Proposer), "canonical_at_observation": canonical, "node_receipt": c.receipt(root, slot, cutoff), "votes": votes}
+		block := M{"root": root, "parent_root": b.Message.Parent, "proposer_index": number(b.Message.Proposer), "canonical_at_observation": canonical, "node_receipt": c.receipt(root, slot, cutoff), "votes": votes, "sync_aggregate": syncParticipation(b)}
 		entry["blocks"] = append(entry["blocks"].([]M), block)
 		entry["observation_status"] = "block data available from assigned node; missing receipt time remains unknown"
 	}
@@ -299,4 +314,16 @@ func (c *Collector) enrichHistory(ctx context.Context, out M, headRoot string, c
 			delete(c.votes, root)
 		}
 	}
+}
+
+func syncParticipation(b Block) M {
+	raw, err := hex.DecodeString(strings.TrimPrefix(b.Message.Body.SyncAggregate.Bits, "0x"))
+	if err != nil || len(raw) == 0 {
+		return M{"available": false}
+	}
+	count := 0
+	for _, v := range raw {
+		count += bits.OnesCount8(v)
+	}
+	return M{"available": true, "signed_positions": count, "total_positions": len(raw) * 8, "note": "committee positions, not unique validators"}
 }

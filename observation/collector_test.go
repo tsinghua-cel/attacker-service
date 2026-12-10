@@ -59,6 +59,8 @@ func TestCollectorAnchorsReceiptsVotesAndOwnRewards(t *testing.T) {
 			data = M{"message": M{"slot": "32", "proposer_index": "3", "state_root": stateRoot, "body": M{"attestations": []M{{"aggregation_bits": "0x03", "data": M{"slot": "31", "index": "0", "beacon_block_root": root}}}}}}
 		case "/eth/v1/beacon/states/" + stateRoot + "/committees":
 			data = []M{{"slot": "31", "index": "0", "validators": []string{"7"}}}
+		case "/eth/v1/validator/duties/proposer/2", "/eth/v1/validator/duties/proposer/3":
+			data = []M{}
 		case "/eth/v1/config/spec":
 			data = spec
 		case "/eth/v2/debug/beacon/states/" + stateRoot:

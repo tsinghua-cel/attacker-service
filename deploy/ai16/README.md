@@ -108,3 +108,8 @@ curl --proxy http://127.0.0.1:10809 https://api.openai.com/v1/models
 ```sh
 dtssh 1863 'tail -n 1 /root/tscel/test-runs/attacker-ai16-20261210/agent-logs/node-01.jsonl | jq .'
 ```
+
+
+### 职责驱动策略的限时迭代
+
+使用 `bounded_test.py` 在现有 16 节点实验上启动独立 dry-run/apply 轮次。默认 600 秒、每 agent 两次模型调用，32 个实际收益采样 slot 的预热，12 秒请求超时、目标职责提前 3 slots。绝对截止时间通过 `AI_STOP_AT_UNIX` 写入每个服务，即使进程重启也不会延长同一次测试。最长允许 1740 秒，小于 30 分钟。报告及私有备份分别放在本轮 `model-check/ai-opt-*/` 和其 `backup/`；不要导出 backup，其中包含环境凭据。
