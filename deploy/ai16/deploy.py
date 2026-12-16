@@ -21,7 +21,7 @@ def start_clients(config,genesis, *, root=ROOT, stage1=False):
     fresh = base.ROOT
     strategy = 'ai-selfish' if stage1 else 'ai'
     project = 'stage1' if stage1 else 'fresh-20261210'
-    idle = ['--env', 'AI_MODEL=', '--env', 'LLM_MODEL='] if stage1 else []
+    idle = ['--env=AI_MODEL=', '--env=LLM_MODEL='] if stage1 else []
     enodes=[]
     for i in range(1,17):
         ip=f'{subnet}.{20+i}'
@@ -59,7 +59,7 @@ def start_clients(config,genesis, *, root=ROOT, stage1=False):
             '/app/attacker','--config=/config/attacker.toml',f'--strategy={strategy}',f'--min-hack-idx={i-1}',f'--max-hack-idx={i-1}',
             f'--project-id=ai16-node{i:02d}-{project}','--loglevel=info'],index=i,
             volumes=[(root/'bin/attacker','/app/attacker',True),(path,'/config/attacker.toml',True),(folder,'/data',False),('/etc/ssl/certs','/etc/ssl/certs',True)],
-            extra=['--env-file',str(env),*idle])
+            extra=[f'--env-file={env}',*idle])
         base.docker('network','connect','--gw-priority','1',EGRESS,base.name('attacker',i))
     for i in range(1,17):
         folder=fresh/f'data/validator-{i:02d}';folder.mkdir(parents=True,exist_ok=True)
@@ -68,7 +68,7 @@ def start_clients(config,genesis, *, root=ROOT, stage1=False):
             '--chain-config-file=/config/config.yml',f'--beacon-rpc-provider={subnet}.{60+i}:4000',
             '--suggested-fee-recipient=0x123463a4b065722e99115d6c222f267d9cabb524'],index=i,
             volumes=[(config,'/config',True),(folder,'/data',False)],env={'ATTACKER_SERVICE_URL':f'http://{subnet}.{140+i}:19000'},
-            memory='1g',cpus='1',extra=['--entrypoint','/usr/bin/validator'])
+            memory='1g',cpus='1',extra=['--entrypoint=/usr/bin/validator'])
     manifest={'experiment':base.NETWORK,'prefix':base.PREFIX,'nodes':16,'validators':16,'attacker_services':16,
               'seconds_per_slot':6,'slots_per_epoch':16,'genesis_timestamp':int(genesis['timestamp'],16),
               'strategy':strategy,'subnet_prefix':subnet,'root':str(root),'project':project,'provider_configured':False,'env_dir':str(root/'env'),'fresh_data_dir':str(fresh/'data')}

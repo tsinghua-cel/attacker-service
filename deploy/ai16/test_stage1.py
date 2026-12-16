@@ -12,10 +12,12 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-import manage
-import stage1_analyze as analysis
-import stage1_deploy as deploy
-import stage1_run as runner
+SCRIPT_DIR = str(Path(__file__).resolve().parent)
+with patch.object(sys, "path", [SCRIPT_DIR, *sys.path]):
+    import manage
+    import stage1_analyze as analysis
+    import stage1_deploy as deploy
+    import stage1_run as runner
 
 
 def settings(scenario="B2"):
@@ -316,7 +318,11 @@ class Stage1(unittest.TestCase):
             self.assertEqual(book.worksheets[number - 1][cell].value, expected)
             book.close()
 
+    @patch.object(sys, "path", [SCRIPT_DIR, *sys.path])
+    @patch.dict(sys.modules)
     def test_full_deployment_docker_arguments(self):
+        # From the repository root, unittest has already loaded deploy/ as a namespace package.
+        sys.modules.pop("deploy", None)
         try:
             import deploy as clients
             import direct_base as base
@@ -343,6 +349,12 @@ class Stage1(unittest.TestCase):
 
         def docker(*args):
             calls.append(" ".join(map(str, args)))
+            if args[0] == "run":
+                for arg in args[1:]:
+                    if arg in base.IMAGES.values():
+                        break
+                    if arg not in ("-d", "--rm"):
+                        self.assertRegex(arg, r"^--[a-z-]+=")
             if args[:2] == ("network", "inspect"):
                 return "[]"
             if args[0] == "exec":

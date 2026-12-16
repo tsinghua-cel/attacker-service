@@ -81,13 +81,13 @@ def identity(index):
 
 def run(role, ip, image, args, *, index=None, volumes=(), env=None, memory='2g', cpus='2', extra=()):
     container = name(role, index)
-    cmd = ['run', '-d', '--name', container, '--label', f'experiment={NETWORK}',
-           '--network', NETWORK, '--ip', ip, '--cpus', cpus, '--memory', memory,
-           '--restart', 'unless-stopped', '--log-opt', 'max-size=10m', '--log-opt', 'max-file=3']
+    cmd = ['run', '-d', f'--name={container}', f'--label=experiment={NETWORK}',
+           f'--network={NETWORK}', f'--ip={ip}', f'--cpus={cpus}', f'--memory={memory}',
+           '--restart=unless-stopped', '--log-opt=max-size=10m', '--log-opt=max-file=3']
     for source, target, readonly in volumes:
-        cmd += ['-v', f'{source}:{target}' + (':ro' if readonly else '')]
+        cmd.append(f'--volume={source}:{target}' + (':ro' if readonly else ''))
     for key, value in (env or {}).items():
-        cmd += ['-e', f'{key}={value}']
+        cmd.append(f'--env={key}={value}')
     cmd += list(extra) + [image] + list(args)
     docker(*cmd)
     print(f'Started {container}', flush=True)
@@ -135,7 +135,7 @@ enable_feedback = false
     (config / 'attacker.toml').chmod(0o600)
     (ROOT / 'data/mysql').mkdir(parents=True, exist_ok=True)
     run('mysql', f'{subnet_prefix}.3', IMAGES['mysql'], ['--default-authentication-plugin=mysql_native_password'],
-        volumes=[(ROOT / 'data/mysql','/var/lib/mysql',False)], extra=['--env-file',str(credentials)])
+        volumes=[(ROOT / 'data/mysql','/var/lib/mysql',False)], extra=[f'--env-file={credentials}'])
 
     def initialize(index):
         folder = ROOT / f'data/geth-{index:02d}'
@@ -144,8 +144,8 @@ enable_feedback = false
     for index in range(1,17):
         initialize(index)
     print('Generating Deneb genesis with exactly 16 interop validators', flush=True)
-    genesis_log = docker('run','--rm','--network','none','-v',f'{config}:/config',
-                         '-v',f'{ROOT}/bin/prysmctl:/usr/bin/prysmctl:ro','--entrypoint','/usr/bin/prysmctl',IMAGES['genesis'],
+    genesis_log = docker('run','--rm','--network=none',f'--volume={config}:/config',
+                         f'--volume={ROOT}/bin/prysmctl:/usr/bin/prysmctl:ro','--entrypoint=/usr/bin/prysmctl',IMAGES['genesis'],
                          'testnet','generate-genesis','--fork=deneb','--num-validators=16',
                          '--genesis-time-delay=180','--output-ssz=/config/genesis.ssz',
                          '--chain-config-file=/config/config.yml',
@@ -156,8 +156,8 @@ enable_feedback = false
 
     def init_geth(index):
         folder = ROOT / f'data/geth-{index:02d}'
-        output = docker('run','--rm','--network','none','--cpus','2','-v',f'{config}:/config:ro',
-                        '-v',f'{folder}:/data','--entrypoint','geth',IMAGES['geth'],
+        output = docker('run','--rm','--network=none','--cpus=2',f'--volume={config}:/config:ro',
+                        f'--volume={folder}:/data','--entrypoint=geth',IMAGES['geth'],
                         '--datadir=/data','init','/config/genesis.json')
         (ROOT / f'logs/geth-init-{index:02d}.log').write_text(output)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -170,7 +170,7 @@ enable_feedback = false
             '--authrpc.jwtsecret=/config/jwtsecret','--nodiscover','--maxpeers=20',
             f'--netrestrict={SUBNET}'], index=index,
             volumes=[(config,'/config',True),(ROOT/f'data/geth-{index:02d}','/data',False)],
-            extra=['--entrypoint','geth'])
+            extra=['--entrypoint=geth'])
     start_clients(config, genesis)
 
 def start_clients(config, genesis):

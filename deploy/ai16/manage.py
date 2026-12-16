@@ -56,21 +56,22 @@ def wait(fn,description,seconds=120):
 
 def reload_service(i, overrides=None):
     name=service_name(i)
-    settings=dict(line.split('=',1) for line in (ROOT/f'env/node-{i:02d}.env').read_text().splitlines() if '=' in line and not line.startswith('#'))
+    env_file = ROOT/f'env/node-{i:02d}.env'
+    settings=dict(line.split('=',1) for line in env_file.read_text().splitlines() if '=' in line and not line.startswith('#'))
     overrides = overrides if overrides is not None else (
         {'AI_MODEL': '', 'LLM_MODEL': ''} if PROJECT == 'stage1' else {})
-    options = [arg for k,v in overrides.items() for arg in ('--env', f'{k}={v}')]
+    options = [f'--env={k}={v}' for k,v in overrides.items()]
     settings.update(overrides)
     strategy=settings.get('AI_STRATEGY','ai')
     if strategy not in ('ai','ai-selfish'):raise ValueError('AI_STRATEGY must be ai or ai-selfish')
     if PROJECT != 'stage1' or docker('ps', '-aq', '--filter', f'name=^/{name}$'):
         docker('stop','-t','10',name)
         docker('rm',name)
-    docker('run','-d','--name',name,'--network',NETWORK,'--ip',f'{SUBNET_PREFIX}.{140+i}',
-           '--label',f'experiment={NETWORK}','--cpus','2','--memory','2g','--restart','unless-stopped',
-           '--log-opt','max-size=10m','--log-opt','max-file=3','--env-file',ROOT/f'env/node-{i:02d}.env', *options,
-           '-v',f'{ROOT}/bin/attacker:/app/attacker:ro','-v',f'{FRESH}/config/node-{i:02d}.toml:/config/attacker.toml:ro',
-           '-v',f'{FRESH}/data/attacker-{i:02d}:/data','-v','/etc/ssl/certs:/etc/ssl/certs:ro',
+    docker('run','-d',f'--name={name}',f'--network={NETWORK}',f'--ip={SUBNET_PREFIX}.{140+i}',
+           f'--label=experiment={NETWORK}','--cpus=2','--memory=2g','--restart=unless-stopped',
+           '--log-opt=max-size=10m','--log-opt=max-file=3',f'--env-file={env_file}', *options,
+           f'--volume={ROOT}/bin/attacker:/app/attacker:ro',f'--volume={FRESH}/config/node-{i:02d}.toml:/config/attacker.toml:ro',
+           f'--volume={FRESH}/data/attacker-{i:02d}:/data','--volume=/etc/ssl/certs:/etc/ssl/certs:ro',
            'ubuntu:22.04','/app/attacker','--config=/config/attacker.toml',f'--strategy={strategy}',
            f'--min-hack-idx={i-1}',f'--max-hack-idx={i-1}',f'--project-id=ai16-node{i:02d}-{PROJECT}','--loglevel=info')
     docker('network','connect','--gw-priority','1',EGRESS,name)
