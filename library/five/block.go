@@ -1,7 +1,6 @@
 package five
 
 import (
-	"fmt"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
 
@@ -24,11 +23,11 @@ func GenSlotStrategy(duties []interface{}) []types.SlotStrategy {
 		c := duty[2]
 
 		slotStrategy := types.SlotStrategy{
-			Slot:    fmt.Sprintf("%d", c.Slot),
+			Slot:    c.Slot,
 			Level:   1,
 			Actions: make(map[string]string),
 		}
-		slotStrategy.Actions["BlockGetNewParentRoot"] = fmt.Sprintf("modifyParentRoot:%d", a.Slot)
+		slotStrategy.Actions["BlockGetNewParentRoot"] = "modifyParentRoot:" + a.Slot
 		strategys = append(strategys, slotStrategy)
 	}
 

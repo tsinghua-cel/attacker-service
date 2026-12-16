@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -66,7 +67,7 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 			t.Error("invalid input")
 			return
 		}
-		if request.Messages[0].Content != systemPrompt() {
+		if input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
 			t.Error("independent policy and protocol were not sent to the model")
 		}
 		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.Recent) == 0 {
@@ -149,6 +150,8 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			}))
 			defer srv.Close()
 			t.Setenv("AI_BASE_URL", srv.URL)
+			t.Setenv("AI_REWARD_VIEW", "self_only")
+			t.Setenv("AI_HISTORY_LIMIT", "91")
 			t.Setenv("AI_MODEL", "test-only")
 			t.Setenv("AI_MIN_HISTORY_SLOTS", "0")
 			t.Setenv("AI_MAX_RUNTIME_SECONDS", "0")
@@ -195,6 +198,10 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			if err := json.Unmarshal(journal, &record); err != nil {
 				t.Fatal(err)
 			}
+			var sent decisionInput
+			if json.Unmarshal(record.Input, &sent) != nil || sent.RewardView != "self_only" || !strings.Contains(sent.MemoryScope, "91 decisions") || !strings.Contains(string(record.Request), "仅提供自身收益") {
+				t.Fatalf("reward view or memory scope missing")
+			}
 			if record.Status.State != want || record.ValidatorIndex != 3 || len(record.Input) == 0 || len(record.Request) == 0 || (!failure && record.Output == "") {
 				t.Fatalf("incomplete round journal: %+v", record)
 			}
@@ -219,5 +226,29 @@ func TestWarmupDoesNotCallModel(t *testing.T) {
 	new(Instance).Run(ctx, types.LibraryParams{Attacker: roundAttacker{b: b, chain: common.GetChainBaseInfo()}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
 	if calls.Load() != 0 || b.AIStatus().State != "warming_up" {
 		t.Fatalf("warmup called model: %d %+v", calls.Load(), b.AIStatus())
+	}
+}
+
+func TestWindowBoundaries(t *testing.T) {
+	t.Setenv("AI_MODEL", "window-test")
+	t.Setenv("AI_BASE_URL", "http://127.0.0.1:1")
+	t.Setenv("AI_MIN_HISTORY_SLOTS", "0")
+	t.Setenv("AI_TARGET_LEAD_SLOTS", "3")
+	t.Setenv("AI_MAX_RUNTIME_SECONDS", "0")
+	t.Setenv("AI_WARMUP_SLOTS", "0")
+	t.Setenv("AI_REWARD_VIEW", "self_only")
+	common.InitSlotTool(6, 16, time.Now().Unix()-32*6)
+	for _, tc := range []struct{ start, end, state string }{
+		{"4000", "4800", "waiting_for_window"}, {"1", "31", "completed"},
+	} {
+		t.Setenv("AI_START_OBSERVE_SLOT", tc.start)
+		t.Setenv("AI_END_TARGET_SLOT", tc.end)
+		b := &roundBackend{applied: make(chan types.Strategy, 1)}
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		new(Instance).Run(ctx, types.LibraryParams{Attacker: roundAttacker{b: b, chain: common.GetChainBaseInfo()}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
+		cancel()
+		if status := b.AIStatus(); status.State != tc.state || status.CompletedRounds != 0 {
+			t.Fatalf("unexpected window state %+v", status)
+		}
 	}
 }

@@ -113,3 +113,43 @@ dtssh 1863 'tail -n 1 /root/tscel/test-runs/attacker-ai16-20261210/agent-logs/no
 ### 职责驱动策略的限时迭代
 
 使用 `bounded_test.py` 在现有 16 节点实验上启动独立 dry-run/apply 轮次。默认 600 秒、每 agent 两次模型调用，32 个实际收益采样 slot 的预热，12 秒请求超时、目标职责提前 3 slots。绝对截止时间通过 `AI_STOP_AT_UNIX` 写入每个服务，即使进程重启也不会延长同一次测试。最长允许 1740 秒，小于 30 分钟。报告及私有备份分别放在本轮 `model-check/ai-opt-*/` 和其 `backup/`；不要导出 backup，其中包含环境凭据。
+
+## 第一阶段
+
+在 Linux Docker 宿主机使用 Go 1.23.4 构建，部署脚本还需 Python 3.9+ 和 `cryptography`。沿用上述镜像、`/root/tscel/bf_workspace/v5/config` 和已有出口网络。新部署独占 `/root/tscel/test-runs/attacker-ai16-stage1`，若目录已存在则退出。旧部署只作为二进制文件和节点环境文件的读取来源。准备部署时关闭全部模型调用。
+
+```sh
+GOTOOLCHAIN=go1.23.4 go build -o build/bin/attacker ./cmd/attacker
+python3 deploy/ai16/stage1_deploy.py --binary build/bin/attacker
+cd deploy/ai16
+export AI16_ROOT=/root/tscel/test-runs/attacker-ai16-stage1
+python3 manage.py status
+```
+
+`manage.py` 优先使用环境中的 `AI16_ROOT`、`NETWORK`、`PREFIX`、`SUBNET_PREFIX`，再读取部署目录的 `fresh/deployment.json` 或 `deployment.json`。没有这些配置时仍管理 20261210 部署。单独对 Stage 1 执行 `manage.py reload` 会回到只采集模式。每次运行使用新的服务进程和日志目录，保留链的连续状态。模型、密钥、端点在 Stage 1 的 `env/node-XX.env` 中配置。不要把这些文件复制到结果归档中。
+
+### 单轮和排期
+
+等待链头同步且 16 个验证者全部活跃。运行脚本使用独立的 Stage 1 默认路径，并在重载前核对部署信息。下列命令会实际调用模型并应用有效决策。A、B 是从 0 开始的验证者编号，容器编号从 1 开始。
+
+```sh
+python3 stage1_run.py --run-id R1-C --pair-id R1 --scenario C --bg 0,1
+python3 stage1_analyze.py calibrate "$AI16_ROOT/stage1-runs/R1-C"
+```
+
+`stage1_schedule.json` 是工作簿中的 18 轮排期。可用 `python3 stage1_run.py --schedule stage1_schedule.json` 运行整个列表。已跑过的轮次从待运行列表中移除，重复 ID 会被拒绝。每轮提前至少 32 个 slot 重载，在 epoch 边界开始。C 和 H0 无干预，B1 只延迟 A 出块，B2 和 H2 延迟 A、B 出块，V2 延迟两者投票。H0 和 H2 仅在模型侧隐藏同伴收益。
+
+`stage1-runs/<run_id>/` 中的 `observations/<validator>/<slot>.json.gz` 保存每个观察时点的完整滑窗。脚本每秒检查一次原子更新的本地文件。`chain_summary.json` 分别记录缺失快照和所有滑窗均未覆盖的 slot。`behavior/` 保存去重的安装和 Hook 事件，`rounds/` 保存原始模型日志。`duties.json` 包含预热在内的 16 个 epoch。最后一个计分 epoch 为 E 时，等待最终确定的检查点至少到 E+2，并检查奖励 API 的 finalized 标记。投票奖惩、提议者总额和同步委员会净额按所属 epoch 计入，余额只用于核对。结算失败保留在 `settlement.json` 的 pending 中。结果不覆盖执行层费用和运行成本。
+
+### 离线分析
+
+分析仅使用 Python 标准库，两份原始模板默认放在 `~/Downloads`，也可指定 `--templates-dir`。校准按 32–95 的原始职责 slot、观察者和区块根或投票身份去重，分位数用最近秩法。收录取同一投票最早一次。统一选定阈值后再做配对，示例数值仅示范命令用法。
+
+```sh
+python3 stage1_analyze.py analyze "$AI16_ROOT"/stage1-runs/R1-* \
+  --late-block-ms 1200 --late-vote-slots 1 --out-dir results
+```
+
+判定采用严格大于。实际可见性取自每轮模型输入，变化信号按背景来源及原始职责 slot 96–159 识别。按观察截止分期的统计中，正延迟属于较晚选择，空动作、null 和零延迟均为主动默认。缺少调用的职责没有观察截止，按目标 slot 单列 missed_duty。缺少执行证据时保留已核验的节点编号，完整执行率留空。简版取基线、变化和恢复后期，每段净额除以 14。完整版按 56、56、28、56 人次计算，配对差分以百分点和 Gwei 表示。每批每个场景选一次运行，最多三批。输出为 `summary.json`、`summary.md`、`stage1.xlsx` 和各轮简版工作簿。
+
+运行 `python3 -m unittest -v test_stage1` 检查离线流程。安装 openpyxl 后测试还会用它重新读取工作簿。

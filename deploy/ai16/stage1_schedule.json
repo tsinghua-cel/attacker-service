@@ -1,0 +1,20 @@
+[
+  {"run_id": "R1-C", "pair_id": "R1", "scenario": "C", "bg": [0, 1]},
+  {"run_id": "R1-B2", "pair_id": "R1", "scenario": "B2", "bg": [0, 1]},
+  {"run_id": "R1-B1", "pair_id": "R1", "scenario": "B1", "bg": [0, 1]},
+  {"run_id": "R1-V2", "pair_id": "R1", "scenario": "V2", "bg": [0, 1]},
+  {"run_id": "R2-V2", "pair_id": "R2", "scenario": "V2", "bg": [5, 9]},
+  {"run_id": "R2-B1", "pair_id": "R2", "scenario": "B1", "bg": [5, 9]},
+  {"run_id": "R2-B2", "pair_id": "R2", "scenario": "B2", "bg": [5, 9]},
+  {"run_id": "R2-C", "pair_id": "R2", "scenario": "C", "bg": [5, 9]},
+  {"run_id": "R3-B1", "pair_id": "R3", "scenario": "B1", "bg": [11, 14]},
+  {"run_id": "R3-C", "pair_id": "R3", "scenario": "C", "bg": [11, 14]},
+  {"run_id": "R3-V2", "pair_id": "R3", "scenario": "V2", "bg": [11, 14]},
+  {"run_id": "R3-B2", "pair_id": "R3", "scenario": "B2", "bg": [11, 14]},
+  {"run_id": "R1-H0", "pair_id": "R1", "scenario": "H0", "bg": [0, 1]},
+  {"run_id": "R1-H2", "pair_id": "R1", "scenario": "H2", "bg": [0, 1]},
+  {"run_id": "R2-H2", "pair_id": "R2", "scenario": "H2", "bg": [5, 9]},
+  {"run_id": "R2-H0", "pair_id": "R2", "scenario": "H0", "bg": [5, 9]},
+  {"run_id": "R3-H0", "pair_id": "R3", "scenario": "H0", "bg": [11, 14]},
+  {"run_id": "R3-H2", "pair_id": "R3", "scenario": "H2", "bg": [11, 14]}
+]

@@ -25,3 +25,11 @@ func runObservedAction(b Backend, rule *slotstrategy.InternalSlotStrategy, hook 
 	}
 	return result
 }
+
+// A default rule has no executor action. Record the actual broadcast callback
+// so an installed empty action map alone is never treated as execution proof.
+func observeDefaultBroadcast(b Backend, uid, hook string, slot uint64) {
+	if recorder, ok := b.(types.AIBehaviorBackend); ok {
+		recorder.RecordAIBehavior(types.AIBehavior{Slot: int64(slot), UID: uid, At: time.Now().UTC(), Kind: "broadcast_hook_default", Hook: hook, Action: "null", Outcome: "broadcast callback reached without action; inclusion unknown"})
+	}
+}

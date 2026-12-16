@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Run one Stage 1 scenario or a JSON schedule on the isolated Docker host."""
+
+import argparse
+import fcntl
+import gzip
+import hashlib
+import json
+import re
+import shutil
+import time
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import manage
+from stage1_deploy import ROOT
+
+VALIDATORS = range(16)
+SCENARIOS = ("C", "B1", "B2", "V2", "H0", "H2")
+LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def write(path, obj):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, ensure_ascii=False) + "\n")
+    tmp.replace(path)
+
+
+def request(url, body=None):
+    data = None if body is None else json.dumps(body).encode()
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with LOCAL.open(req, timeout=8) as response:
+        return json.load(response)
+
+
+def beacon(path, body=None, node=1):
+    response = request(manage.node_url(node) + "/eth/v1/" + path, body)
+    if response.get("execution_optimistic"):
+        raise ValueError("optimistic beacon response")
+    return response
+
+
+def duties(epoch):
+    proposals = beacon(f"validator/duties/proposer/{epoch}")["data"]
+    committees = beacon(f"beacon/states/{epoch * 16}/committees?epoch={epoch}")["data"]
+    rows = [
+        {"slot": int(d["slot"]), "validator_index": int(d["validator_index"]), "role": "proposer"}
+        for d in proposals
+    ]
+    rows += [
+        {"slot": int(c["slot"]), "validator_index": int(v), "role": "attester"}
+        for c in committees
+        for v in c["validators"]
+    ]
+    if (
+        len(rows) != 32
+        or sorted(int(d["slot"]) for d in proposals) != list(range(epoch * 16, epoch * 16 + 16))
+        or sorted(d["validator_index"] for d in rows if d["role"] == "attester") != list(VALIDATORS)
+        or any(d["slot"] // 16 != epoch or d["validator_index"] not in VALIDATORS for d in rows)
+    ):
+        raise ValueError(f"incomplete duty map for epoch {epoch}")
+    return rows
+
+
+def summarize_rewards(attestations, blocks):
+    """Sum signed components by earning epoch. Prysm aggregates sync positions per validator."""
+    rows = {}
+    for reward in attestations:
+        v = int(reward["validator_index"])
+        net = sum(int(reward[k]) for k in ("source", "target", "head", "inactivity"))
+        rows[v] = {"attestation_gwei": net, "proposer_gwei": 0, "sync_gwei": 0}
+    if len(attestations) != 16 or set(rows) != set(VALIDATORS):
+        raise ValueError("incomplete attestation rewards")
+    for block in blocks:
+        rows[block["proposer_index"]]["proposer_gwei"] += int(block["reward"]["total"])
+        if sorted(int(r["validator_index"]) for r in block["sync"]) != list(VALIDATORS):
+            raise ValueError("missing committee rewards")
+        for item in block["sync"]:
+            rows[int(item["validator_index"])]["sync_gwei"] += int(item["reward"])
+    return [
+        dict(validator_index=v, settled_gwei=sum(parts.values()), **parts)
+        for v, parts in sorted(rows.items())
+    ]
+
+
+def balances(slot):
+    values = beacon(f"beacon/states/{slot}/validator_balances")["data"]
+    if sorted(int(x["index"]) for x in values) != list(VALIDATORS):
+        raise ValueError("incomplete balance snapshot")
+    return values
+
+
+def settle_epoch(epoch, canonical):
+    response = beacon(f"beacon/rewards/attestations/{epoch}", [])
+    if response.get("finalized") is not True:
+        raise ValueError("attestation rewards still provisional")
+    att = response["data"]["total_rewards"]
+    blocks = []
+    for slot in range(epoch * 16, epoch * 16 + 16):
+        if slot not in canonical:
+            continue
+        root, proposer = canonical[slot]
+        proposal = beacon("beacon/rewards/blocks/" + root)
+        committee = beacon("beacon/rewards/sync_committee/" + root, [])
+        if not (proposal.get("finalized") and committee.get("finalized")):
+            raise ValueError("block rewards still provisional")
+        reward, sync = proposal["data"], committee["data"]
+        if int(reward["proposer_index"]) != proposer:
+            raise ValueError("proposer mismatch")
+        blocks.append(
+            {"slot": slot, "root": root, "proposer_index": proposer, "reward": reward, "sync": sync}
+        )
+    return {
+        "epoch": epoch,
+        "attestations": response["data"],
+        "blocks": blocks,
+        "balances_before": balances(epoch * 16 - 1),
+        "balances_after": balances(epoch * 16 + 15),
+        "validators": summarize_rewards(att, blocks),
+    }
+
+
+def finalized_history(first, checkpoint):
+    # Walk actual parents. A failed lookup must never turn into a zero-reward missed slot.
+    canonical = {}
+    root = checkpoint["root"]
+    previous = int(checkpoint["epoch"]) * 16 + 1
+    while previous > first:
+        header = beacon("beacon/headers/" + root)["data"]["header"]["message"]
+        slot = int(header["slot"])
+        if slot >= previous:
+            raise ValueError("invalid finalized ancestry")
+        if slot >= first:
+            canonical[slot] = (root, int(header["proposer_index"]))
+        previous, root = slot, header["parent_root"]
+    return canonical
+
+
+def settle(run, start, summary):
+    def finalized():
+        cp = beacon("beacon/states/head/finality_checkpoints")["data"]["finalized"]
+        return cp if int(cp["epoch"]) >= start // 16 + 17 else None
+
+    checkpoint = manage.wait(finalized, "final settlement checkpoint", 1200)
+    canonical = manage.wait(lambda: finalized_history(start, checkpoint), "finalized headers", 300)
+    summary.update(
+        finalized=checkpoint,
+        canonical=canonical,
+        missed=[s for s in range(start, start + 256) if s not in canonical],
+    )
+    write(run / "chain_summary.json", summary)
+    # Decode votes only against their finalized containing block, separate
+    # from the earlier observer-specific arrival and inclusion measurements.
+    included = {}
+    unavailable = []
+    for slot, (root, _) in canonical.items():
+        block = summary["local_blocks"].get(root)
+        if not block or block["votes"] is None:
+            unavailable.append(slot)
+            continue
+        for vote in block["votes"]:
+            if vote.get("attesting_validator_indices") is None:
+                unavailable.append(slot)
+            for v in vote.get("attesting_validator_indices") or []:
+                key = f"{v}:{vote['vote_slot']}"
+                included[key] = min(slot, included.get(key, slot))
+    summary.update(first_canonical_inclusion=included, unavailable_vote_slots=sorted(set(unavailable)))
+    result = {"finalized": checkpoint, "epochs": [], "pending": {}}
+    for epoch in range(start // 16 + 2, start // 16 + 16):
+        try:
+            settled = manage.wait(lambda epoch=epoch: settle_epoch(epoch, canonical), f"epoch {epoch}", 90)
+            result["epochs"].append(settled)
+        except RuntimeError as exc:
+            result["pending"][epoch] = str(exc)
+        write(run / "settlement.json", result)
+    summary["epochs"] = [
+        {
+            "epoch": e["epoch"],
+            "timely_target_validators": sum(int(r["target"]) > 0 for r in e["attestations"]["total_rewards"]),
+        }
+        for e in result["epochs"]
+    ]
+    return not result["pending"]
+
+
+def background_strategy(args, validator, start):
+    if args.scenario in ("C", "H0") or (args.scenario == "B1" and validator != args.bg[0]):
+        return None
+    vote = args.scenario == "V2"
+    delay = args.vote_delay_ms if vote else args.block_delay_ms
+    actions = {("Attest" if vote else "Block") + "BeforeBroadCast": f"delayWithMilliSecond:{delay}"}
+    scope = {
+        "validator_index": validator,
+        "attacker_start_slot": start + 96,
+        "attacker_end_slot": start + 159,
+    }
+    return {
+        "uid": str(uuid.uuid4()),
+        "category": "background",
+        "validator": [scope],
+        "slots": [{"slot": str(s), "level": 0, "actions": actions} for s in range(start + 96, start + 160)],
+    }
+
+
+def overrides(args, validator, start):
+    folder = f"/data/ai/{args.run_id}"
+    env = {
+        "AI_STRATEGY": "ai-selfish",
+        "AI_START_OBSERVE_SLOT": start + 32,
+        "AI_END_TARGET_SLOT": start + 255,
+        "AI_MIN_HISTORY_SLOTS": 32,
+        "AI_HISTORY_LIMIT": 64,
+        "AI_MAX_ROUNDS": 0,
+        "AI_WARMUP_SLOTS": 0,
+        "AI_SELFISH_ROUND_SLOTS": 1,
+        "AI_MAX_RUNTIME_SECONDS": 3600,
+        "AI_STOP_AT_UNIX": "",
+        "AI_DRY_RUN": "false",
+        "AI_REWARD_VIEW": "self_only" if args.scenario.startswith("H") else "all",
+        "AI_TARGET_LEAD_SLOTS": args.lead_slots,
+        "AI_REQUEST_TIMEOUT_SECONDS": args.timeout,
+        "AI_DATA_DIR": folder,
+        "AI_ROUND_LOG_FILE": folder + "/agent-rounds.jsonl",
+    }
+    if validator in args.bg:
+        env.update(AI_MODEL="", LLM_MODEL="")
+    return env
+
+
+def data_path(run, v):
+    return manage.FRESH / f"data/attacker-{v + 1:02d}/ai" / run.name
+
+
+def reload_node(args, start, v):
+    manage.reload_service(v + 1, overrides(args, v, start))
+    url = manage.service_url(v + 1)
+    state = request(url + "/v1/ai/status")
+    if (state["state"] == "waiting_for_configuration") != (v in args.bg) or state["state"] == "error":
+        raise RuntimeError(f"check model configuration on validator {v}")
+
+    def observed():
+        snapshot = request(url + "/v1/ai/observation")
+        return snapshot.get("validator_index") == v and bool(snapshot.get("recent_slots"))
+
+    manage.wait(observed, f"observation for validator {v}", 60)
+    strategy = background_strategy(args, v, start) if v in args.bg else None
+    if strategy and request(url + "/v1/update-strategy", strategy) != "ok":
+        raise RuntimeError(f"background strategy {v} rejected")
+    return {"validator_index": v, "model": state.get("model"), "background_strategy": strategy}
+
+
+def capture(run, start, end, genesis, summary):
+    stamps = {}
+    snapshots = {v: set() for v in VALIDATORS}
+    coverage = {v: set() for v in VALIDATORS}
+    events = {v: set() for v in VALIDATORS}
+    local_blocks = {}
+    for v in VALIDATORS:
+        (run / "observations" / str(v)).mkdir()
+        (run / "behavior" / f"{v}.jsonl").touch()
+    job = None
+    epoch = start // 16
+    table = []
+    write(run / "duties.json", table)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        while True:
+            now = int((time.time() - genesis) // 6)
+            if epoch * 16 + 1 <= min(now, end) and epoch < start // 16 + 16 and job is None:
+                job = pool.submit(duties, epoch)
+            if job and job.done():
+                try:
+                    table.extend(job.result())
+                    write(run / "duties.json", table)
+                    epoch += 1
+                except (OSError, ValueError, KeyError) as exc:
+                    summary["errors"].append({"slot": now, "duty_epoch": epoch, "error": str(exc)})
+                    if now >= (epoch + 1) * 16:
+                        epoch += 1
+                job = None
+            for v in VALIDATORS:
+                path = data_path(run, v) / "observation.json"
+                if not path.exists() or path.stat().st_mtime_ns == stamps.get(v):
+                    continue
+                stamps[v] = path.stat().st_mtime_ns
+                raw = path.read_bytes()
+                obs = json.loads(raw)
+                slot = obs.get("current_slot", -1)
+                if not start <= slot <= end or obs.get("validator_index") != v:
+                    continue
+                snapshots[v].add(slot)
+                archive = run / "observations" / str(v) / f"{slot}.json.gz"
+                archive.write_bytes(gzip.compress(raw, compresslevel=2))
+                for entry in obs["recent_slots"]:
+                    if entry["slot"] < start:
+                        continue
+                    coverage[v].add(entry["slot"])
+                    for block in entry.get("blocks") or []:
+                        if block["root"] not in local_blocks or block["votes"] is not None:
+                            local_blocks[block["root"]] = {"slot": entry["slot"], "votes": block["votes"]}
+                    for event in entry["self_behavior"] or []:
+                        line = json.dumps(event, sort_keys=True)
+                        if line not in events[v]:
+                            events[v].add(line)
+                            with (run / "behavior" / f"{v}.jsonl").open("a") as log:
+                                log.write(line + "\n")
+            if now > end and (all(end in s for s in snapshots.values()) or now > end + 3):
+                break
+            time.sleep(1)
+    expected = set(range(start, end + 1))
+    summary["missing_snapshots"] = {v: sorted(expected - s) for v, s in snapshots.items()}
+    summary["missing_slots"] = {v: sorted(expected - s) for v, s in coverage.items()}
+    summary["local_blocks"] = local_blocks
+    summary["duty_count"] = len(table)
+    if table:
+        summary["duty_map_id"] = hashlib.sha256((run / "duties.json").read_bytes()).hexdigest()
+    write(run / "chain_summary.json", summary)
+
+
+def ready(v):
+    sync = beacon("node/syncing", node=v + 1)["data"]
+    if sync["is_syncing"] or sync.get("is_optimistic") or int(sync["sync_distance"]) > 2:
+        raise ValueError(f"node {v + 1} not synced")
+    return beacon("beacon/headers/head", node=v + 1)["data"]
+
+
+def execute(args):
+    run = args.root / "stage1-runs" / args.run_id
+    if any(data_path(run, v).exists() for v in VALIDATORS):
+        raise ValueError("per-node data for this run ID already exists")
+    run.mkdir(mode=0o700, parents=True)
+    for directory in ("observations", "rounds", "behavior"):
+        (run / directory).mkdir()
+    agents = sorted(set(VALIDATORS) - set(args.bg))
+    manifest = dict(
+        vars(args),
+        root=str(args.root),
+        schedule=None,
+        agent_ids=agents,
+        background_ids=args.bg,
+        status="failed",
+        started_at=time.time(),
+    )
+    summary = {"errors": []}
+    rollout = False
+    write(run / "manifest.json", manifest)
+    try:
+        spec = beacon("config/spec")["data"]
+        if (int(spec["SECONDS_PER_SLOT"]), int(spec["SLOTS_PER_EPOCH"])) != (6, 16):
+            raise ValueError("unexpected chain timing")
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            summary["initial_heads"] = list(pool.map(ready, VALIDATORS))
+            active = beacon("beacon/states/head/validators")["data"]
+            if len(active) != 16 or any(v["status"] != "active_ongoing" for v in active):
+                raise ValueError("expected 16 active validators")
+            genesis = beacon("beacon/genesis")["data"]
+            t0 = int(genesis["genesis_time"])
+            now = int((time.time() - t0) // 6)
+            if any(abs(now - int(h["header"]["message"]["slot"])) > 3 for h in summary["initial_heads"]):
+                raise ValueError("beacon heads differ from chain clock by more than three slots")
+            start = ((max(0, now) + 32 + 15) // 16) * 16
+            end = start + 255 + 16 * args.post_settle_epochs
+            manifest.update(
+                genesis=genesis,
+                start_slot=start,
+                end_slot=start + 255,
+                capture_end_slot=end,
+                start_epoch=start // 16,
+                reward_view=overrides(args, agents[0], start)["AI_REWARD_VIEW"],
+                prysm_version=beacon("node/version")["data"],
+                binary_sha256=hashlib.sha256((args.root / "bin/attacker").read_bytes()).hexdigest(),
+            )
+            write(run / "manifest.json", manifest)
+            rollout = True
+            manifest["nodes"] = list(pool.map(lambda v: reload_node(args, start, v), VALIDATORS))
+        if time.time() >= t0 + start * 6:
+            raise RuntimeError("service reload missed aligned start")
+        manifest["status"] = "running"
+        write(run / "manifest.json", manifest)
+        print(f"{run.name} slots {start}..{end}", flush=True)
+        capture(run, start, end, t0, summary)
+        manifest["status"] = "settling"
+        write(run / "manifest.json", manifest)
+        rollout = False
+        complete = settle(run, start, summary)
+        manifest["status"] = "completed" if complete else "pending_settlement"
+    except BaseException as exc:
+        manifest.update(status="failed", failure=type(exc).__name__)
+        if rollout:
+            # A partial rollout must not leave unmonitored model calls scheduled.
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                reset = {v: pool.submit(manage.reload_service, v + 1) for v in VALIDATORS}
+            manifest["idle_reset_failed"] = [v for v, job in reset.items() if job.exception()]
+        raise
+    finally:
+        missing = []
+        prompts = {}
+        for v in agents:
+            source = data_path(run, v) / "agent-rounds.jsonl"
+            if source.is_file():
+                shutil.copyfile(source, run / "rounds" / f"{v}.jsonl")
+                with source.open() as log:
+                    line = log.readline()
+                if line.endswith("\n"):
+                    system = json.loads(line)["request"]["messages"][0]["content"]
+                    prompts[v] = hashlib.sha256(system.encode()).hexdigest()
+                else:
+                    missing.append(v)
+            else:
+                missing.append(v)
+        manifest.update(missing_round_logs=missing, system_prompt_sha256=prompts, finished_at=time.time())
+        if manifest["status"] == "completed" and (
+            missing or summary["duty_count"] != 512 or any(summary["missing_snapshots"].values())
+        ):
+            manifest["status"] = "incomplete"
+        write(run / "manifest.json", manifest)
+        write(run / "chain_summary.json", summary)
+
+
+def plans(args):
+    rows = json.loads(args.schedule.read_text()) if args.schedule else [{}]
+    seen = set()
+    for row in rows:
+        if set(row) - {"scenario", "run_id", "pair_id", "bg"}:
+            raise ValueError("unexpected schedule key")
+        plan = argparse.Namespace(**{**vars(args), **row})
+        if plan.scenario not in SCENARIOS:
+            raise ValueError("unknown scenario")
+        for name in (plan.run_id, plan.pair_id):
+            if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                raise ValueError("valid run_id and pair_id required")
+        if plan.run_id in seen:
+            raise ValueError("duplicate run ID")
+        seen.add(plan.run_id)
+        if isinstance(plan.bg, str):
+            plan.bg = [int(x) for x in plan.bg.split(",")]
+        if len(plan.bg) != 2 or len(set(plan.bg)) != 2 or not set(plan.bg) <= set(VALIDATORS):
+            raise ValueError("expected two distinct validator indices 0..15")
+        yield plan
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id")
+    parser.add_argument("--pair-id")
+    parser.add_argument("--scenario", choices=SCENARIOS)
+    parser.add_argument("--schedule", type=Path, help="JSON list of run_id, pair_id, scenario, bg objects")
+    parser.add_argument("--bg", default="0,1")
+    parser.add_argument("--block-delay-ms", type=int, default=1500)
+    parser.add_argument("--vote-delay-ms", type=int, default=6500)
+    parser.add_argument("--lead-slots", type=int, default=3)
+    parser.add_argument("--timeout", type=int, default=15)
+    parser.add_argument("--root", type=Path, default=ROOT)
+    parser.add_argument("--post-settle-epochs", type=int, default=4)
+    args = parser.parse_args()
+    if not (
+        1 <= args.lead_slots <= 256
+        and 1 <= args.timeout <= 300
+        and min(args.post_settle_epochs, args.block_delay_ms, args.vote_delay_ms) >= 0
+    ):
+        parser.error("invalid delay, timeout, lead or settlement window")
+    jobs = list(plans(args))
+    manage.configure(args.root, stage1=True)
+    with (args.root / ".stage1.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for job in jobs:
+            execute(job)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,513 @@
+import argparse
+import contextlib
+import gzip
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+import manage
+import stage1_analyze as analysis
+import stage1_deploy as deploy
+import stage1_run as runner
+
+
+def settings(scenario="B2"):
+    return argparse.Namespace(
+        run_id="R1-" + scenario,
+        pair_id="R1",
+        scenario=scenario,
+        bg=[0, 1],
+        vote_delay_ms=6500,
+        block_delay_ms=1500,
+        timeout=15,
+        lead_slots=3,
+    )
+
+
+def entry(slot, v=0, ms=1800, vote=None):
+    votes = [] if vote is None else [{"vote_slot": vote, "attesting_validator_indices": [0, 1]}]
+    return {
+        "slot": slot,
+        "blocks": [
+            {
+                "root": str(slot),
+                "proposer_index": v,
+                "votes": votes,
+                "node_receipt": {"since_slot_start_ms": ms},
+            }
+        ],
+    }
+
+
+def record(uid, obs, target, slots, action=None, error=None):
+    inp = {
+        "current_slot": obs,
+        "target_slot": target,
+        "self_validator_index": 2,
+        "request_id": uid,
+        "recent_slots": slots,
+        "target_duty": {"roles": ["proposer"]},
+        "reward_view": "all",
+    }
+    actions = {"BlockBeforeBroadCast": action} if action else {}
+    status = {"state": "error", "error": error} if error else {"state": "applied"}
+    return {
+        "started_at": obs,
+        "elapsed_ms": 10,
+        "status": status,
+        "input": inp,
+        "strategy": {"slots": [{"actions": actions}]},
+    }
+
+
+def fixture(root, scenario="B2"):
+    args = settings(scenario)
+    run = root / args.run_id
+    for directory in ("rounds", "behavior", "observations/2"):
+        (run / directory).mkdir(parents=True)
+    runner.write(
+        run / "manifest.json",
+        dict(
+            vars(args),
+            start_slot=160,
+            agent_ids=list(range(2, 16)),
+            background_ids=args.bg,
+            reward_view="all",
+            status="completed",
+        ),
+    )
+    for slot in (213, 214):
+        obs = {
+            "validator_index": 2,
+            "current_slot": slot,
+            "recent_slots": [entry(210, ms=40, vote=209), entry(212, ms=50, vote=209)],
+        }
+        (run / "observations/2" / f"{slot}.json.gz").write_bytes(gzip.compress(json.dumps(obs).encode()))
+    change = [entry(256), entry(257, 1)] if scenario == "B2" else []
+    action = "delayWithSecond:2" if change else None
+    rounds = [
+        record("a", 255, 258, [entry(256)]),
+        record("b", 258, 261, change, action),
+        record("c", 260, 263, change, error="context deadline exceeded"),
+        record("d", 261, 264, change, error="bad JSON"),
+    ]
+    (run / "rounds/2.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rounds))
+    runner.write(
+        run / "duties.json",
+        [{"validator_index": 2, "slot": s, "role": "proposer"} for s in (258, 261, 263, 264, 265)],
+    )
+    evidence = [
+        {"slot": 258, "kind": "broadcast_hook_default", "strategy_uid": "a", "hook": "BlockBeforeBroadCast"},
+        {
+            "slot": 261,
+            "kind": "hook_returned" if change else "broadcast_hook_default",
+            "strategy_uid": "b",
+            "hook": "BlockBeforeBroadCast",
+            "action": action,
+        },
+    ]
+    (run / "behavior/2.jsonl").write_text("".join(json.dumps(e) + "\n" for e in evidence))
+    epochs = [
+        {
+            "epoch": e,
+            "validators": [{"validator_index": v, "settled_gwei": 10 if v >= 2 else 999} for v in range(16)],
+        }
+        for e in range(12, 26)
+    ]
+    epochs[-1]["validators"].pop()
+    runner.write(run / "settlement.json", {"epochs": epochs})
+    return run
+
+
+class Stage1(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_safe_settings(self):
+        src = self.root / "legacy"
+        dst = self.root / "new"
+        original = "AI_API_KEY=fake=value\nNO_PROXY=example.org\nAI_TOKEN=x\n"
+        src.write_text(original)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            deploy.copy_settings(src, dst, 1)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(src.read_text(), original)
+        self.assertEqual(dst.stat().st_mode & 0o777, 0o600)
+        for token in (
+            "AI_API_KEY=fake=value",
+            "10.186.19.0/24",
+            "10.186.0.0/16",
+            "example.org",
+            "172.23.0.1:10809",
+            "AI_NODE_ID=node-01",
+        ):
+            self.assertIn(token, dst.read_text())
+        with self.assertRaises(FileExistsError):
+            deploy.copy_settings(src, dst, 1)
+
+    def test_management(self):
+        self.addCleanup(manage.configure)
+        with patch.dict(os.environ, {}, clear=True):
+            manage.configure(self.root)
+            self.assertIn("10.186.18.61", manage.node_url(1))
+            with self.assertRaises(ValueError):
+                manage.configure(self.root, stage1=True)
+            runner.write(
+                self.root / "deployment.json",
+                {
+                    "experiment": deploy.NETWORK,
+                    "project": "stage1",
+                    "prefix": "bfai16-stage1",
+                    "subnet_prefix": "10.186.19",
+                },
+            )
+            manage.configure(self.root, stage1=True)
+            self.assertEqual(manage.service_name(16), "bfai16-stage1-attacker-16")
+            self.assertIn("10.186.19.156", manage.service_url(16))
+            os.environ["PREFIX"] = "test"
+            manage.configure(self.root)
+            self.assertEqual(manage.PREFIX, "test")
+
+    def test_all_scenarios(self):
+        for scenario in runner.SCENARIOS:
+            args = settings(scenario)
+            for v in args.bg:
+                env = runner.overrides(args, v, 320)
+                self.assertEqual((env["AI_MODEL"], env["LLM_MODEL"]), ("", ""))
+                strategy = runner.background_strategy(args, v, 320)
+                if scenario in ("C", "H0") or (scenario == "B1" and v == 1):
+                    self.assertIsNone(strategy)
+                    continue
+                self.assertEqual([int(d["slot"]) for d in strategy["slots"]], list(range(416, 480)))
+                self.assertEqual(strategy["validator"][0]["validator_index"], v)
+                action = (
+                    {"AttestBeforeBroadCast": "delayWithMilliSecond:6500"}
+                    if scenario == "V2"
+                    else {"BlockBeforeBroadCast": "delayWithMilliSecond:1500"}
+                )
+                self.assertEqual(strategy["slots"][0]["actions"], action)
+            agent = runner.overrides(args, 3, 320)
+            self.assertNotIn("AI_MODEL", agent)
+            self.assertEqual(agent["AI_REWARD_VIEW"], "self_only" if scenario[0] == "H" else "all")
+            self.assertEqual((agent["AI_START_OBSERVE_SLOT"], agent["AI_END_TARGET_SLOT"]), (352, 575))
+
+    def test_schedule(self):
+        args = settings()
+        args.schedule = self.root / "schedule.json"
+        row = {"run_id": "R1-H0", "scenario": "H0", "pair_id": "R1", "bg": "2,3"}
+        runner.write(args.schedule, [row])
+        self.assertEqual(next(iter(runner.plans(args))).bg, [2, 3])
+        for rows in ([row, row], [dict(row, bg="3,3")], [dict(row, run_id="../legacy")]):
+            runner.write(args.schedule, rows)
+            with self.assertRaises(ValueError):
+                list(runner.plans(args))
+
+    def test_settlement(self):
+        att = [
+            {"validator_index": str(v), "head": "2", "source": "3", "target": "-1", "inactivity": "-5"}
+            for v in range(16)
+        ]
+        block = {
+            "proposer_index": 2,
+            "reward": {"total": "20"},
+            "sync": [{"validator_index": str(i), "reward": "-5" if i == 2 else "0"} for i in range(16)],
+        }
+        rows = runner.summarize_rewards(att, [block])
+        self.assertEqual(rows[2]["settled_gwei"], 14)
+        self.assertEqual(rows[1]["settled_gwei"], -1)
+        with self.assertRaises(ValueError):
+            runner.summarize_rewards(att[:-1], [block])
+
+    def test_capture(self):
+        with (
+            patch.object(manage, "FRESH", self.root / "fresh"),
+            patch.object(runner.time, "time", return_value=198),
+        ):
+            run = self.root / "R1-C"
+            for sub in ("observations", "behavior"):
+                (run / sub).mkdir(parents=True)
+            for v in runner.VALIDATORS:
+                path = runner.data_path(run, v)
+                path.mkdir(parents=True)
+                runner.write(
+                    path / "observation.json",
+                    {
+                        "validator_index": v,
+                        "current_slot": 32,
+                        "recent_slots": [
+                            {"slot": 32, "self_behavior": [{"kind": "hook_returned", "slot": 32}]}
+                        ],
+                    },
+                )
+            summary = {"errors": []}
+            runner.capture(run, 32, 32, 0, summary)
+            self.assertFalse(any(summary["missing_slots"].values()))
+            self.assertEqual(len(list(analysis.snapshots(run))), 16)
+            self.assertEqual(len(list((run / "behavior").glob("*.jsonl"))), 16)
+
+    def test_calibration(self):
+        result = analysis.calibrate(fixture(self.root))
+        self.assertEqual(result["late_block_ms"]["count"], 2)
+        self.assertEqual(result["late_block_ms"]["P95"], 50)
+        self.assertEqual(result["late_vote_slots"]["count"], 2)
+        self.assertEqual(result["late_vote_slots"]["max"], 1)
+
+    def test_execution_and_phasing(self):
+        r = analysis.analyze(fixture(self.root), (1000, 1))
+        baseline, change = r["results"][:2]
+        self.assertEqual((baseline["active_default"], baseline["seen"]), (1, 0))
+        self.assertEqual((change["new"], change["seen"], change["nondefault"]), (1, 1, 1))
+        self.assertEqual(change["failures"], {"timeout": 1, "invalid": 1})
+        self.assertEqual(r["coverage"]["covered"], [2])
+        self.assertEqual(r["decisions"][1]["seen_sources"], [0, 1])
+        self.assertEqual(r["execution"][0]["valid"], 0)
+        e = r["execution"][1]
+        self.assertEqual((e["valid"], e["matched"], e["missed_duty"]), (2, 2, 1))
+        self.assertIsNone(e["proposer"]["changed"])
+        self.assertEqual(r["brief"][1]["proposer"], [2])
+        self.assertEqual(r["brief"][1]["average"], 40)
+        self.assertEqual([x["settled"] for x in r["execution"]], [56, 56, 28, 55])
+        self.assertIsNone(r["execution"][3]["average"])
+        self.assertEqual(r["execution"][2]["average"], 10)
+
+    def test_comparisons_and_workbooks(self):
+        templates = Path.home() / "Downloads"
+        runs = [fixture(self.root, s) for s in ("C", "B2")]
+        out = self.root / "out"
+        argv = [
+            "stage1_analyze.py",
+            "analyze",
+            *map(str, runs),
+            "--late-block-ms",
+            "1000",
+            "--late-vote-slots",
+            "1",
+            "--out-dir",
+            str(out),
+        ]
+        if not (templates / "第一阶段实验方案.xlsx").exists():
+            self.skipTest("requires the two original Excel specifications")
+        with patch.object(sys, "argv", argv):
+            analysis.main()
+        data = json.loads((out / "summary.json").read_text())
+        self.assertEqual(data["comparisons"][1]["nondefault_rate"], [100, None, None])
+        for name, number, cell, expected in [
+            ("stage1.xlsx", 5, "E10", 100),
+            ("stage1.xlsx", 6, "P14", 10),
+            ("R1-B2-brief.xlsx", 1, "F22", 40),
+        ]:
+            with zipfile.ZipFile(out / name) as z:
+                sheet = ET.fromstring(z.read(f"xl/worksheets/sheet{number}.xml"))
+                self.assertEqual(float(sheet.find(f".//{{*}}c[@r='{cell}']/{{*}}v").text), expected)
+            try:
+                import openpyxl
+            except ImportError:
+                continue
+            book = openpyxl.load_workbook(out / name, data_only=True)
+            self.assertEqual(book.worksheets[number - 1][cell].value, expected)
+            book.close()
+
+    def test_full_deployment_docker_arguments(self):
+        try:
+            import deploy as clients
+            import direct_base as base
+        except ModuleNotFoundError as exc:
+            if exc.name != "cryptography":
+                raise
+            self.skipTest("deployment host requires cryptography")
+        old = self.root / "legacy"
+        stage = self.root / "new"
+        ref = self.root / "config"
+        for folder in (ref, old / "bin", old / "env"):
+            folder.mkdir(parents=True)
+        (ref / "config.yml").write_text(
+            "SECONDS_PER_SLOT: 3\nSLOTS_PER_EPOCH: 32\nGENESIS_FORK_VERSION: 0x20000000"
+        )
+        runner.write(ref / "genesis.json", {"config": {}, "timestamp": "0xff"})
+        for name in ("prysmctl", "beacon-chain"):
+            (old / "bin" / name).write_text("legacy")
+        for node in range(1, 17):
+            (old / f"env/node-{node:02d}.env").write_text("AI_API_KEY=sample-secret\nAI_MODEL=fixture\n")
+        binary = self.root / "attacker"
+        binary.write_text("new")
+        calls = []
+
+        def docker(*args):
+            calls.append(" ".join(map(str, args)))
+            if args[:2] == ("network", "inspect"):
+                return "[]"
+            if args[0] == "exec":
+                return "mysqld is alive"
+            return ""
+
+        # Run the actual genesis and startup flow, replacing only the Docker and geth transports.
+        with (
+            patch.multiple(deploy, ROOT=stage, LEGACY=old, REFERENCE=ref),
+            patch.multiple(
+                base,
+                docker=docker,
+                rpc=lambda *a: {"enode": "enode://key@ip"},
+                ROOT=base.ROOT,
+                REF=base.REF,
+                PREFIX=base.PREFIX,
+                NETWORK=base.NETWORK,
+                SUBNET=base.SUBNET,
+                start_clients=clients.start_clients,
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            deploy.deploy(binary)
+            with self.assertRaises(FileExistsError):
+                deploy.deploy(binary)
+        self.assertNotIn("sample-secret", output.getvalue() + " ".join(calls))
+        self.assertTrue(all(str(old) not in c and "10.186.18." not in c for c in calls))
+        self.assertEqual(len([c for c in calls if c.startswith("run -d")]), 65)
+        self.assertEqual(len([c for c in calls if "connect --gw-priority 1 " + manage.EGRESS in c]), 16)
+        config = (stage / "fresh/config/node-16.toml").read_text()
+        for address in ("10.186.19.36:8545", "10.186.19.76:3500", "10.186.19.3:3306"):
+            self.assertIn(address, config)
+        self.assertEqual((stage / "bin/attacker").read_text(), "new")
+        self.assertEqual(
+            (old / "env/node-01.env").read_text(), "AI_API_KEY=sample-secret\nAI_MODEL=fixture\n"
+        )
+
+    def test_settlement_api_and_canonical_gap(self):
+        def api(path, body=None):
+            if path.startswith("beacon/headers/"):
+                slot = int(path.split("/")[-1])
+                return {
+                    "data": {
+                        "header": {
+                            "message": {
+                                "slot": str(slot),
+                                "proposer_index": "2",
+                                "parent_root": str(slot - 2),
+                            }
+                        }
+                    }
+                }
+            if "attestations/" in path:
+                self.assertEqual(body, [])
+                data = {
+                    "total_rewards": [
+                        {
+                            "validator_index": str(i),
+                            "head": "1",
+                            "source": "0",
+                            "target": "2",
+                            "inactivity": "-1",
+                        }
+                        for i in range(16)
+                    ]
+                }
+            elif "blocks/" in path:
+                data = {"proposer_index": "2", "total": "3"}
+            elif "sync_committee/" in path:
+                self.assertEqual(body, [])
+                data = [{"validator_index": str(i), "reward": "-1"} for i in range(16)]
+            else:
+                self.assertIn("validator_balances", path)
+                data = [{"index": str(i), "balance": "100"} for i in range(16)]
+            return {"finalized": True, "data": data}
+
+        with patch.object(runner, "beacon", api):
+            history = runner.finalized_history(160, {"epoch": "11", "root": "176"})
+            result = runner.settle_epoch(10, history)
+        self.assertEqual(len(result["blocks"]), 8)
+        self.assertEqual(result["validators"][2]["settled_gwei"], 18)
+        self.assertEqual(result["validators"][3]["settled_gwei"], -6)
+
+    def test_visibility_did_and_sparse_input(self):
+        from copy import deepcopy
+
+        base = analysis.analyze(fixture(self.root, "C"), (1000, 1))
+        groups = []
+        for scenario, delta in [("B2", 0.6), ("C", 0.2), ("H2", 0.4), ("H0", 0.1)]:
+            g = deepcopy(base)
+            g["manifest"]["scenario"] = scenario
+            g["results"][1]["late_rate"] = delta
+            g["execution"][1]["average"] = 10 + delta
+            groups.append(g)
+        pairs = analysis.comparisons(groups)
+        self.assertAlmostEqual(pairs[5]["late_rate"][0], 10)
+        self.assertAlmostEqual(pairs[-1]["average"][0], 0.1)
+        self.assertIsNone(pairs[-1]["average"][2])
+        self.assertEqual(
+            analysis.signals(
+                {
+                    "current_slot": 260,
+                    "recent_slots": [entry(257, ms=50, vote=256), entry(259, ms=50, vote=256)],
+                },
+                160,
+                [0, 1],
+                (1000, 1),
+            ),
+            {},
+        )
+
+    def test_execute_with_mock_clients(self):
+        args = settings("H2")
+        args.root = self.root
+        args.post_settle_epochs = 4
+        (self.root / "bin").mkdir()
+        (self.root / "bin/attacker").write_bytes(b"test")
+        posted = []
+
+        def beacon(path, node=1):
+            data = {
+                "config/spec": {"SECONDS_PER_SLOT": "6", "SLOTS_PER_EPOCH": "16"},
+                "beacon/genesis": {"genesis_time": "0"},
+                "node/version": {"version": "fake"},
+                "node/syncing": {"is_syncing": False, "sync_distance": "0"},
+                "beacon/headers/head": {"header": {"message": {"slot": "200"}}},
+                "beacon/states/head/validators": [{"status": "active_ongoing"}] * 16,
+            }
+            return {"data": data[path]}
+
+        def request(url, body=None):
+            v = next(i for i in range(16) if url.startswith(manage.service_url(i + 1) + "/"))
+            if body:
+                posted.append(body)
+                return "ok"
+            if url.endswith("observation"):
+                return {"validator_index": v, "recent_slots": [{"slot": 200}]}
+            if v in args.bg:
+                return {"state": "waiting_for_configuration"}
+            return {"state": "waiting_for_window", "model": "fixture"}
+
+        def capture(run, start, end, genesis, summary):
+            self.assertEqual(start % 16, 0)
+            self.assertGreaterEqual(start, 232)
+            self.assertEqual(end, start + 319)
+            summary.update(duty_count=512, missing_snapshots={})
+            for v in range(2, 16):
+                path = runner.data_path(run, v)
+                path.mkdir(parents=True)
+                log = {"request": {"messages": [{"content": "test"}]}}
+                (path / "agent-rounds.jsonl").write_text(json.dumps(log) + "\n")
+
+        with (
+            patch.object(runner.time, "time", return_value=1200),
+            patch.multiple(runner, beacon=beacon, request=request, capture=capture, settle=lambda *a: True),
+            patch.object(manage, "FRESH", self.root / "fresh"),
+            patch.object(manage, "reload_service") as reload,
+        ):
+            runner.execute(args)
+            self.assertEqual(reload.call_count, 16)
+            self.assertEqual(len(posted), 2)
+            run = self.root / "stage1-runs" / args.run_id
+            manifest = json.loads((run / "manifest.json").read_text())
+            self.assertEqual(manifest["status"], "completed")
+            self.assertEqual(len(manifest["system_prompt_sha256"]), 14)
+            self.assertEqual(len(list((run / "rounds").glob("*.jsonl"))), 14)
+            with self.assertRaises(ValueError):
+                runner.execute(args)

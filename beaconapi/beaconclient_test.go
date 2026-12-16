@@ -3,13 +3,22 @@ package beaconapi
 import (
 	"encoding/json"
 	"fmt"
+	"os"
 	"strconv"
 	"testing"
 )
 
-// test GetValidators
+func testEndpoint(t *testing.T, name string) string {
+	t.Helper()
+	endpoint := os.Getenv(name)
+	if endpoint == "" {
+		t.Skipf("requires %s", name)
+	}
+	return endpoint
+}
+
 func TestGetValidators(t *testing.T) {
-	endpoint := "52.221.177.10:34000" // grpc endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_GRPC")
 	pubks, err := GetValidators(endpoint)
 	if err != nil {
 		t.Fatalf("get validators failed err:%s", err)
@@ -18,7 +27,7 @@ func TestGetValidators(t *testing.T) {
 }
 
 func TestGetGenesisState(t *testing.T) {
-	endpoint := "http://18.168.16.120:32946"
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	state, err := client.GetLatestValidators()
 	if err != nil {
@@ -35,7 +44,7 @@ func TestGetGenesisState(t *testing.T) {
 }
 
 func TestGetAllReward(t *testing.T) {
-	endpoint := "52.221.177.10:33500" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	res, err := client.GetAllValReward(1)
 	if err != nil {
@@ -45,7 +54,7 @@ func TestGetAllReward(t *testing.T) {
 }
 
 func TestGetConfig(t *testing.T) {
-	endpoint := "52.221.177.10:33500" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	epoch, err := client.GetIntConfig(SLOTS_PER_EPOCH)
 	if err != nil {
@@ -55,7 +64,7 @@ func TestGetConfig(t *testing.T) {
 }
 
 func TestGetLatestBeaconHeader(t *testing.T) {
-	endpoint := "52.221.177.10:33500" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 
 	header, err := client.GetLatestBeaconHeader()
@@ -67,7 +76,7 @@ func TestGetLatestBeaconHeader(t *testing.T) {
 }
 
 func TestGetAllAttestDuties(t *testing.T) {
-	endpoint := "52.221.177.10:14000" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	duties, err := client.GetProposerDuties(2)
 	//duties, err := client.GetCurrentEpochProposerDuties()
@@ -94,7 +103,7 @@ func TestGetAllAttestDuties(t *testing.T) {
 }
 
 func TestGetSignedBlockById(t *testing.T) {
-	endpoint := "13.41.176.56:14000" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	data, err := client.GetDenebBlockBySlot(2)
 	if err != nil {
@@ -105,7 +114,7 @@ func TestGetSignedBlockById(t *testing.T) {
 }
 
 func TestGetBlockReward(t *testing.T) {
-	endpoint := "13.41.176.56:14000" // grpc gateway endpoint
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	data, err := client.GetBlockReward(2)
 	if err != nil {
@@ -116,7 +125,7 @@ func TestGetBlockReward(t *testing.T) {
 }
 
 func TestProposeDuty(t *testing.T) {
-	endpoint := "47.242.120.101:34002"
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	epochs := make([]int, 0)
 	//h, err := client.GetLatestBeaconHeader()
@@ -150,7 +159,7 @@ func TestProposeDuty(t *testing.T) {
 }
 
 func TestProposeSlotRoot(t *testing.T) {
-	endpoint := "47.242.120.101:34003"
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	root, err := client.GetSlotRoot(64)
 	if err != nil {
@@ -161,7 +170,7 @@ func TestProposeSlotRoot(t *testing.T) {
 }
 
 func TestBeaconState(t *testing.T) {
-	endpoint := "47.242.120.101:34002"
+	endpoint := testEndpoint(t, "TEST_BEACON_URL")
 	client := NewBeaconGwClient(endpoint)
 	state, err := client.GetBeaconState("head")
 	if err != nil {

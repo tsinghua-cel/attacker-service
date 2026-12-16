@@ -74,6 +74,7 @@ func (api apiHandler) UpdateStrategy(c *gin.Context) {
 	if err != nil {
 		log.WithError(err).Error("UpdateStrategy ctx.ShouldBindJSON error")
 		c.JSON(http.StatusBadRequest, err.Error())
+		return
 	}
 	err = api.backend.UpdateStrategy(req)
 	if err != nil {

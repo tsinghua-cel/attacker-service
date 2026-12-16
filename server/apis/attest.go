@@ -50,7 +50,9 @@ func (s *AttestAPI) BeforeBroadCast(slot uint64) types.AttackerResponse {
 	}
 	report := false
 
+	uid := ""
 	if st, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
+		uid = st.UID
 
 		action := st.Actions["AttestBeforeBroadCast"]
 		if action != nil {
@@ -61,6 +63,9 @@ func (s *AttestAPI) BeforeBroadCast(slot uint64) types.AttackerResponse {
 		} else {
 			//log.WithField("slot", slot).Trace("not find action AttestBeforeBroadCast")
 		}
+	}
+	if !report {
+		observeDefaultBroadcast(s.b, uid, "AttestBeforeBroadCast", slot)
 	}
 	if report {
 		log.WithFields(log.Fields{

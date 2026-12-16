@@ -2,14 +2,16 @@ package collection
 
 import (
 	"github.com/tsinghua-cel/attacker-service/beaconapi"
+	"os"
+	"strings"
 	"testing"
 )
 
 func TestGetAttRewards(t *testing.T) {
-	// bftest_1
-	beacon := "http://18.168.16.120:33401" // prysm beacon node.
-	//beacon := "http://18.168.16.120:33406" // lighthouse beacon node.
-	//beacon := "http://18.168.16.120:33409" // teku beacon node.
+	beacon := os.Getenv("TEST_BEACON_REWARDS_URL")
+	if beacon == "" {
+		t.Skip("requires TEST_BEACON_REWARDS_URL")
+	}
 	client := beaconapi.NewBeaconGwClient(beacon)
 	slot := 62
 	root, err := client.GetSlotRoot(int64(slot))
@@ -35,12 +37,11 @@ func TestGetAttRewards(t *testing.T) {
 }
 
 func TestGetBlockRewards(t *testing.T) {
-	// bftest_2
-	clList := []string{
-		"http://18.168.16.120:33432", // node 1 prysm beacon node.
-		"http://18.168.16.120:33437", // node 2 prysm beacon node.	client := beaconapi.NewBeaconGwClient(beacon)
-		"http://18.168.16.120:33442", // node 2 prysm beacon node.	client := beaconapi.NewBeaconGwClient(beacon)
+	urls := os.Getenv("TEST_BEACON_BLOCK_URLS")
+	if urls == "" {
+		t.Skip("requires TEST_BEACON_BLOCK_URLS")
 	}
+	clList := strings.Split(urls, ",")
 	for i, beacon := range clList {
 		client := beaconapi.NewBeaconGwClient(beacon)
 		slot := 7

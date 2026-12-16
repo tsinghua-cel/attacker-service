@@ -14,6 +14,13 @@ import (
 	"github.com/tsinghua-cel/attacker-service/types"
 )
 
+type observationCollector interface {
+	Collect(context.Context) json.RawMessage
+	Snapshot() json.RawMessage
+	Record(types.BlockReceipt) error
+	RecordBehavior(types.AIBehavior)
+}
+
 func (s *Server) startObservations() {
 	if os.Getenv("AI_NODE_ID") == "" {
 		return

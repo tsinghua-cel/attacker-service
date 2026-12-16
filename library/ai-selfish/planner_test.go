@@ -3,6 +3,7 @@ package aiselfish
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,15 +12,16 @@ import (
 )
 
 func TestDutySchedulingAndActionScope(t *testing.T) {
+	chain := types.ChainBaseInfo{SecondsPerSlot: 6}
 	schedule := types.AISchedule{Opportunities: []types.AIDuty{{Slot: 20, Roles: []string{"attester"}}, {Slot: 24, Roles: []string{"proposer"}}}}
-	if _, ok := selectDuty(schedule, 16, 3, nil); ok {
+	if _, ok := selectDuty(schedule, 16, 3, nil, chain, time.Unix(96, 0)); ok {
 		t.Fatal("scheduled too early")
 	}
-	duty, ok := selectDuty(schedule, 17, 3, nil)
+	duty, ok := selectDuty(schedule, 17, 3, nil, chain, time.Unix(102, 0))
 	if !ok || duty.Slot != 20 {
 		t.Fatal("missed own duty")
 	}
-	if _, ok := selectDuty(schedule, 17, 3, map[int64]bool{20: true}); ok {
+	if _, ok := selectDuty(schedule, 17, 3, map[int64]bool{20: true}, chain, time.Unix(102, 0)); ok {
 		t.Fatal("duplicate target")
 	}
 	in := testInput()
@@ -109,6 +111,51 @@ func TestAbsoluteDeadlineSurvivesRestart(t *testing.T) {
 		new(Instance).Run(context.Background(), types.LibraryParams{Attacker: roundAttacker{b: b, chain: common.GetChainBaseInfo()}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
 		if b.AIStatus().State != "time_limit_reached" || len(b.applied) > 0 {
 			t.Fatal("expired experiment restarted")
+		}
+	}
+}
+
+func TestAdjacentDutyDeadline(t *testing.T) {
+	chain := types.ChainBaseInfo{SecondsPerSlot: 6}
+	schedule := types.AISchedule{Opportunities: []types.AIDuty{
+		{Slot: 23, Roles: []string{"attester"}}, {Slot: 20, Roles: []string{"attester"}}, {Slot: 22, Roles: []string{"proposer"}}, {Slot: 21, Roles: []string{"attester"}},
+	}}
+	at := dutyDeadline(chain, 21).Add(-2 * time.Second)
+	for _, tc := range []struct {
+		at        time.Time
+		attempted map[int64]bool
+		want      int64
+	}{
+		{at, nil, 21}, {at.Add(time.Nanosecond), nil, 22}, {at, map[int64]bool{21: true, 22: true}, 23},
+	} {
+		got, ok := selectDuty(schedule, 20, 3, tc.attempted, chain, tc.at)
+		if !ok || got.Slot != tc.want {
+			t.Fatalf("got %+v want %d", got, tc.want)
+		}
+	}
+}
+
+func TestSelfRewards(t *testing.T) {
+	raw := json.RawMessage(`[{"earnings":{"peer_mean":"secret","validators":[{"validator_index":0,"balance_gwei":"12","rank":"secret"},{"validator_index":1,"balance_gwei":"secret"}]}},{"earnings":{"summary":"secret","validators":[]}},{"earnings":null}]`)
+	final := json.RawMessage(`{"available":true,"total":"secret","validators":[{"validator_index":"0","net_gwei":"15","rank":"secret"},{"validator_index":"1","net_gwei":"secret"}]}`)
+	obs := observationInput{Network: json.RawMessage(`{}`), Recent: raw, Finalized: final}
+	if err := restrictRewards(&obs, 0); err != nil {
+		t.Fatal(err)
+	}
+	_, r, q, err := compactObservation(obs)
+	if err != nil || q.EarningsSlots != 1 || strings.Contains(string(r)+string(obs.Finalized), "secret") || !strings.Contains(string(r), `"balance_gwei":"12"`) || !strings.Contains(string(obs.Finalized), `"net_gwei":"15"`) {
+		t.Fatalf("bad projection: %s %s %v", r, obs.Finalized, err)
+	}
+	if !strings.Contains(string(raw), "secret") || !strings.Contains(string(final), "secret") {
+		t.Fatal("mutated original")
+	}
+}
+
+func TestHistoryLimit(t *testing.T) {
+	for input, want := range map[string]int{"": 64, "0": 64, "1": 1, "256": 256, "257": 64} {
+		t.Setenv("AI_HISTORY_LIMIT", input)
+		if historyLimit() != want {
+			t.Fatal(input)
 		}
 	}
 }

@@ -10,6 +10,9 @@ import (
 )
 
 func TestMultiChat(t *testing.T) {
+	if os.Getenv("TEST_LIVE_AI") != "1" {
+		t.Skip("requires TEST_LIVE_AI=1 and a configured provider")
+	}
 	key := os.Getenv("OPENAI_API_KEY")
 	url := os.Getenv("OPENAI_BASE_URL")
 	client := deepseek.NewClient(key, url)

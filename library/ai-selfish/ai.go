@@ -24,6 +24,21 @@ func (*Instance) Description() string {
 	return "Round-based AI strategy with an independent rational self-interest policy prompt."
 }
 
+func slotSetting(name string) int64 {
+	n, err := strconv.ParseInt(os.Getenv(name), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func historyLimit() int {
+	if n, err := strconv.Atoi(os.Getenv("AI_HISTORY_LIMIT")); err == nil && n >= 1 && n <= 256 {
+		return n
+	}
+	return 64
+}
+
 func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBacker) {
 	backend := p.Attacker.GetBackend()
 	telemetry, ok := backend.(types.AIObservationBackend)
@@ -31,11 +46,21 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		log.Error("AI observation backend unavailable")
 		return
 	}
+	startObserve, endTarget := slotSetting("AI_START_OBSERVE_SLOT"), slotSetting("AI_END_TARGET_SLOT")
+	limit := historyLimit()
+	view := os.Getenv("AI_REWARD_VIEW")
+	if view == "" {
+		view = "all"
+	}
+	if view != "all" && view != "self_only" {
+		telemetry.SetAIStatus(types.AIStatus{State: "error", Error: "AI_REWARD_VIEW must be all or self_only"})
+		return
+	}
 	runtimeLimit := 0
 	if n, e := strconv.Atoi(os.Getenv("AI_MAX_RUNTIME_SECONDS")); e == nil && n > 0 {
 		runtimeLimit = n
-		if runtimeLimit > 1740 {
-			runtimeLimit = 1740
+		if runtimeLimit > 7200 {
+			runtimeLimit = 7200
 		}
 	}
 	if runtimeLimit > 0 {
@@ -103,8 +128,13 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			continue
 		}
 		now := common.CurrentSlot()
+		if endTarget > 0 && now >= endTarget {
+			status.State = "completed"
+			telemetry.SetAIStatus(status)
+			return
+		}
 		round := now / roundSlots
-		if attempted == round {
+		if attempted == round && endTarget == 0 {
 			continue
 		}
 		raw := telemetry.AIObservation()
@@ -113,6 +143,39 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			status.State = "waiting_for_observation"
 			telemetry.SetAIStatus(status)
 			continue
+		}
+		if *obs.Current < startObserve {
+			status.State = "waiting_for_window"
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		// Default lead accommodates the configured provider timeout, including
+		// a partial current slot. Calls remain sequential; missed slots aren't replayed.
+		seconds := int64(chain.SecondsPerSlot)
+		lead := int64((cfg.Timeout+time.Duration(seconds)*time.Second-1)/(time.Duration(seconds)*time.Second)) + 1
+		if n, e := strconv.ParseInt(os.Getenv("AI_TARGET_LEAD_SLOTS"), 10, 64); e == nil && n >= 1 && n <= 256 {
+			lead = n
+		}
+		duty, ready := selectDuty(obs.Duties, now, lead, targets, chain, time.Now())
+		if !ready || (endTarget > 0 && duty.Slot > endTarget) {
+			if endTarget > 0 && now+lead > endTarget {
+				status.State = "completed"
+				telemetry.SetAIStatus(status)
+				return
+			}
+			status.State = "waiting_for_duty"
+			telemetry.SetAIStatus(status)
+			continue
+		}
+		if attempted == round {
+			continue
+		}
+		if view == "self_only" {
+			if err := restrictRewards(&obs, p.MinValidatorIndex); err != nil {
+				status.State = "waiting_for_observation"
+				telemetry.SetAIStatus(status)
+				continue
+			}
 		}
 		compactNetwork, compactRecent, quality, compactErr := compactObservation(obs)
 		if compactErr != nil {
@@ -126,26 +189,9 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			telemetry.SetAIStatus(status)
 			continue
 		}
-		// Default lead accommodates the configured provider timeout, including
-		// a partial current slot. Calls remain sequential; missed slots aren't replayed.
-		seconds := int64(chain.SecondsPerSlot)
-		lead := int64((cfg.Timeout+time.Duration(seconds)*time.Second-1)/(time.Duration(seconds)*time.Second)) + 1
-		if n, e := strconv.ParseInt(os.Getenv("AI_TARGET_LEAD_SLOTS"), 10, 64); e == nil && n >= 1 && n <= 256 {
-			lead = n
-		}
-		duty, ready := selectDuty(obs.Duties, now, lead, targets)
-		if !ready {
-			status.State = "waiting_for_duty"
-			telemetry.SetAIStatus(status)
-			continue
-		}
 		start := duty.Slot
 		end := start
-		// A response must arrive before the target window, otherwise it is discarded.
-		deadline := time.Unix(chain.GenesisTime+start*int64(chain.SecondsPerSlot), 0).Add(-250 * time.Millisecond)
-		if time.Until(deadline) < time.Second {
-			continue
-		}
+		deadline := dutyDeadline(chain, start)
 		attempted = round
 		status.RoundStartSlot = start
 		status.RoundEndSlot = end
@@ -183,7 +229,8 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			input.ExecutionMode = "dry_run"
 		}
 		input.History = decisionFeedback(history, obs.Recent, p.MinValidatorIndex, *obs.Current)
-		input.MemoryScope = "current service process; last 16 decisions; chain observations are not causal profit attribution"
+		input.RewardView = view
+		input.MemoryScope = fmt.Sprintf("current service process; last %d decisions; chain observations are not causal profit attribution", limit)
 		input.Finalized = obs.Finalized
 		input.Timing = map[string]interface{}{"observed_at": obs.ObservedAt, "request_at": time.Now().UTC(), "wall_clock_slot": now, "observation_age_ms": time.Since(obs.ObservedAt).Milliseconds(), "target_start_at": time.Unix(chain.GenesisTime+start*seconds, 0).UTC(), "request_deadline": deadline, "provider_timeout_seconds": cfg.Timeout.Seconds()}
 		input.Available = dutyCatalog(input.MaxDelay, roots, duty)
@@ -203,6 +250,9 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
 		callStarted := time.Now()
 		system := systemPrompt()
+		if view == "self_only" {
+			system += "\n- reward_view=self_only：本轮仅提供自身收益。"
+		}
 		content, err := cfg.Complete(callCtx, system, data)
 		elapsed := time.Since(callStarted).Milliseconds()
 		cancel()
@@ -216,7 +266,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if err == nil {
 			err = checkDutyStillKnown(telemetry.AIObservation(), duty, time.Now(), chain.SecondsPerSlot)
 		}
-		if err == nil && common.CurrentSlot() >= start {
+		if err == nil && (!time.Now().Before(deadline) || common.CurrentSlot() >= start) {
 			err = fmt.Errorf("response missed target slot")
 		}
 		if err == nil && !dryRun {
@@ -240,8 +290,8 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			actions = strategy.Slots[0].Actions
 		}
 		history = append(history, pastDecision{UID: input.RequestID, Target: start, Roles: duty.Roles, Actions: actions, State: status.State, Error: status.Error, DryRun: dryRun})
-		if len(history) > 16 {
-			history = history[len(history)-16:]
+		if len(history) > limit {
+			history = history[len(history)-limit:]
 		}
 		completedRounds++
 		status.CompletedRounds = completedRounds

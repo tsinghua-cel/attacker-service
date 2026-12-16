@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -151,18 +152,104 @@ func hasRole(roles []string, role string) bool {
 	return false
 }
 
-// Schedule just in time for a known duty, and never regenerate the same target.
-func selectDuty(schedule types.AISchedule, now, lead int64, attempted map[int64]bool) (types.AIDuty, bool) {
+func dutyDeadline(chain types.ChainBaseInfo, slot int64) time.Time {
+	return time.Unix(chain.GenesisTime+slot*int64(chain.SecondsPerSlot), 0).Add(-250 * time.Millisecond)
+}
+
+// A serial call can finish inside another duty's lead window.
+func selectDuty(schedule types.AISchedule, now, lead int64, attempted map[int64]bool, chain types.ChainBaseInfo, at time.Time) (types.AIDuty, bool) {
+	var first types.AIDuty
+	found := false
 	for _, d := range schedule.Opportunities {
-		if d.Slot != now+lead || attempted[d.Slot] {
+		if d.Slot <= now || d.Slot > now+lead || attempted[d.Slot] || (found && d.Slot >= first.Slot) {
 			continue
 		}
-		if hasRole(d.Roles, "attester") || hasRole(d.Roles, "proposer") {
-			return d, true
+		if !hasRole(d.Roles, "attester") && !hasRole(d.Roles, "proposer") {
+			continue
+		}
+		if dutyDeadline(chain, d.Slot).Sub(at) < 2*time.Second {
+			continue
+		}
+		first, found = d, true
+	}
+	return first, found
+}
+
+// Rebuild both reward envelopes from known fields. RawMessage decoding keeps
+// the collector's full snapshot immutable, including for offline settlement.
+func restrictRewards(obs *observationInput, self int) error {
+	var slots []map[string]json.RawMessage
+	if err := json.Unmarshal(obs.Recent, &slots); err != nil {
+		return err
+	}
+	for _, slot := range slots {
+		if raw := slot["earnings"]; raw != nil {
+			filtered, err := selfRewards(raw, self, false)
+			if err != nil {
+				return err
+			}
+			slot["earnings"] = filtered
 		}
 	}
-	return types.AIDuty{}, false
+	recent, err := json.Marshal(slots)
+	if err != nil {
+		return err
+	}
+	obs.Recent = recent
+	obs.Finalized, err = selfRewards(obs.Finalized, self, true)
+	return err
 }
+
+func selfRewards(raw json.RawMessage, self int, finalized bool) (json.RawMessage, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw, nil
+	}
+	var sample map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sample); err != nil {
+		return nil, err
+	}
+	result := map[string]interface{}{}
+	keys := []string{"sampled_at", "head_slot", "head_root"}
+	if finalized {
+		keys = []string{"epoch", "finalized_checkpoint_epoch", "api_finalized", "available", "scope", "unit", "unavailable_reason"}
+	}
+	for _, k := range keys {
+		if v, ok := sample[k]; ok {
+			result[k] = v
+		}
+	}
+	var rows []map[string]json.RawMessage
+	if data := sample["validators"]; data != nil {
+		if err := json.Unmarshal(data, &rows); err != nil {
+			return nil, err
+		}
+	}
+	selected := []map[string]json.RawMessage{}
+	id := strconv.Itoa(self)
+	for _, row := range rows {
+		// Snapshot indices are numbers, Beacon API indices are decimal strings.
+		idx := string(row["validator_index"])
+		if idx != id && idx != strconv.Quote(id) {
+			continue
+		}
+		if finalized {
+			clean := map[string]json.RawMessage{}
+			for _, k := range []string{"validator_index", "head", "source", "target", "inactivity", "net_gwei"} {
+				if v, ok := row[k]; ok {
+					clean[k] = v
+				}
+			}
+			row = clean
+		}
+		selected = append(selected, row)
+	}
+	result["validators"] = selected
+	if finalized && len(selected) == 0 {
+		result["available"] = false
+	}
+	return json.Marshal(result)
+}
+
 func dutyCatalog(maxDelay int64, roots map[int64]string, duty types.AIDuty) map[string]interface{} {
 	catalog := actionCatalog(maxDelay, roots)
 	hooks := map[string][]string{}

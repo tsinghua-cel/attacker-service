@@ -20,7 +20,6 @@ import (
 	"github.com/tsinghua-cel/attacker-service/feedback"
 	"github.com/tsinghua-cel/attacker-service/generator"
 	"github.com/tsinghua-cel/attacker-service/generator/utils"
-	"github.com/tsinghua-cel/attacker-service/observation"
 	"github.com/tsinghua-cel/attacker-service/openapi"
 	"github.com/tsinghua-cel/attacker-service/rpc"
 	"github.com/tsinghua-cel/attacker-service/server/apis"
@@ -43,7 +42,7 @@ type Server struct {
 	cacheMu           sync.Mutex
 	aiMu              sync.RWMutex
 	aiStatus          types.AIStatus
-	observer          *observation.Collector
+	observer          observationCollector
 	config            *config.Config
 	rpcAPIs           []rpc.API   // List of APIs currently provided by the node
 	http              *httpServer //
@@ -513,8 +512,40 @@ func (s *Server) UpdateStrategy(strategy types.Strategy) error {
 	if check && dbmodel.GetStrategyByUUID(strategy.Uid) != nil {
 		return errors.New("strategy already exists")
 	}
+	if err := s.installStrategy(strategy); err != nil {
+		return err
+	}
+	dbmodel.InsertNewStrategy(&strategy)
+	if check && s.config.EnableFeedback {
+		s.mux.Lock()
+		s.historyStrategy.Add(strategy.Uid, HistoryStrategy{Strategy: strategy})
+		s.mux.Unlock()
+		newParsed, err := slotstrategy.ParseToInternalSlotStrategy(s, strategy.Slots)
+		if err != nil {
+			return err
+		}
+		s.feedBacker.AddNewStrategy(strategy.Uid, strategy, newParsed)
+	}
+	return nil
+}
+
+// installStrategy publishes rules and validator scopes together after validation.
+// Caller serializes updates and owns the incoming snapshot.
+func (s *Server) installStrategy(strategy types.Strategy) error {
 	next := s.GetStrategy()
-	if strategy.Category == "ai-selfish" {
+	if strategy.Category == "background" {
+		// Broadcast callbacks carry only a slot, so enforce the scope here.
+		if s.minMaliciousIdx != s.maxMaliciousIdx || len(strategy.Validators) != 1 || strategy.Validators[0].ValidatorIndex != s.minMaliciousIdx || strategy.Uid == "" {
+			return errors.New("background requires a UID and the local validator")
+		}
+		for _, rule := range strategy.Slots {
+			slot, err := strconv.ParseInt(rule.Slot, 10, 64)
+			if err != nil || slot < 0 || rule.Slot != strconv.FormatInt(slot, 10) || strategy.GetValidatorRole(s.minMaliciousIdx, slot) != types.AttackerRole {
+				return errors.New("background slot outside validator scope")
+			}
+		}
+		next = &strategy
+	} else if strategy.Category == "ai-selfish" {
 		var err error
 		next, err = mergeSelfish(next, strategy, s.minMaliciousIdx, s.maxMaliciousIdx, common.CurrentSlot())
 		if err != nil {
@@ -574,17 +605,6 @@ func (s *Server) UpdateStrategy(strategy types.Strategy) error {
 	s.internal = parsed
 	s.strategyMu.Unlock()
 	s.recordInstalled(strategy)
-	dbmodel.InsertNewStrategy(&strategy)
-	if check && s.config.EnableFeedback {
-		s.mux.Lock()
-		s.historyStrategy.Add(strategy.Uid, HistoryStrategy{Strategy: strategy})
-		s.mux.Unlock()
-		newParsed, err := slotstrategy.ParseToInternalSlotStrategy(s, strategy.Slots)
-		if err != nil {
-			return err
-		}
-		s.feedBacker.AddNewStrategy(strategy.Uid, strategy, newParsed)
-	}
 	return nil
 }
 

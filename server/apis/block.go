@@ -98,7 +98,9 @@ func (s *BlockAPI) todoActionsWithSlot(slot uint64, name string) types.AttackerR
 		Cmd: types.CMD_NULL,
 	}
 
+	uid := ""
 	if t, find := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot)); find {
+		uid = t.UID
 		action := t.Actions[name]
 		if action != nil {
 			log.WithFields(log.Fields{
@@ -109,6 +111,9 @@ func (s *BlockAPI) todoActionsWithSlot(slot uint64, name string) types.AttackerR
 			result.Cmd = r.Cmd
 			report = true
 		}
+	}
+	if !report && name == "BlockBeforeBroadCast" {
+		observeDefaultBroadcast(s.b, uid, "BlockBeforeBroadCast", slot)
 	}
 	if report {
 

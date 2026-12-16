@@ -2,11 +2,16 @@ package beaconapi
 
 import (
 	"fmt"
+	"os"
 	"testing"
 )
 
 func TestBeaconGwClient_MonitorReorgEvent(t *testing.T) {
-	beaconGwClient := NewBeaconGwClient("13.41.176.56:15000")
+	url := os.Getenv("TEST_BEACON_HEADER_URL")
+	if url == "" {
+		t.Skip("requires TEST_BEACON_HEADER_URL")
+	}
+	beaconGwClient := NewBeaconGwClient(url)
 	//ch := beaconGwClient.MonitorReorgEvent()
 	//for {
 	//	select {
@@ -24,7 +29,11 @@ func TestBeaconGwClient_MonitorReorgEvent(t *testing.T) {
 }
 
 func TestBeaconGwClient_GetGenesis(t *testing.T) {
-	beaconGwClient := NewBeaconGwClient("13.41.176.56:14000")
+	url := os.Getenv("TEST_BEACON_GENESIS_URL")
+	if url == "" {
+		t.Skip("requires TEST_BEACON_GENESIS_URL")
+	}
+	beaconGwClient := NewBeaconGwClient(url)
 	genesis, err := beaconGwClient.GetGenesis()
 	if err != nil {
 		t.Error(err)

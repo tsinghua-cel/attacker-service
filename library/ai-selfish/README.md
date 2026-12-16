@@ -22,7 +22,7 @@ go build -o build/bin/attacker ./cmd/attacker
 
 ## 调度和输出
 
-默认每个 slot 检查一次自身职责，仅在目标职责前的 lead 个 slot 发起决策，同一目标不重复调用。串行请求模型；没有合适职责时等待，慢请求错过的职责不追补。下一轮显式携带本进程最近最多 16 次决策及可观察执行反馈。
+每次在未来 lead 个 slot 内选择最早的未尝试职责，距离请求截止至少 2 秒。串行调用跨过 slot 边界后，仍在窗口内的相邻职责可以继续决策。同一目标只尝试一次。
 
 | 环境变量 | 默认值 | 含义 |
 | --- | --- | --- |
@@ -37,7 +37,11 @@ go build -o build/bin/attacker ./cmd/attacker
 | `AI_MAX_ROUNDS` | `0`（不限） | 最多调用多少轮；失败也计数，达到后状态为 `completed`，进程继续采集 |
 | `AI_WARMUP_SLOTS` | `0` | 模型首次请求前等待的 slot 数，验收设为 4，给新区块接收时间和收益采样留出时间 |
 | `AI_MIN_HISTORY_SLOTS` | `32` | 至少积累多少个实际收益采样 slot 才允许请求，0–32；接收时间缺失另在 data_quality 中披露 |
-| `AI_MAX_RUNTIME_SECONDS` | `0` | 从策略进程启动起的运行时限，含预热；正值最多 1740 秒，达到后停止模型循环 |
+| `AI_START_OBSERVE_SLOT` | 无 | 正数指定首个允许请求的观察 slot，未到时状态为 waiting_for_window |
+| `AI_END_TARGET_SLOT` | 无 | 正数指定最后可选目标，含该 slot。窗口内无剩余职责后完成，采集继续 |
+| `AI_HISTORY_LIMIT` | 64 | 携带的最近决策数上限，1–256 |
+| `AI_REWARD_VIEW` | all | self_only 仅向模型展示自身估计和已结算投票收益，磁盘观测始终完整 |
+| `AI_MAX_RUNTIME_SECONDS` | `0` | 从策略进程启动起的运行时限，含预热；正值最多 7200 秒，达到后停止模型循环 |
 | `AI_STOP_AT_UNIX` | 无 | 实验绝对截止时间，重启不会延长；与运行时限取更早者 |
 | `AI_DRY_RUN` | `false` | `true` 时调用真实模型并校验响应，记录 `validated`，不安装规则 |
 
@@ -51,7 +55,7 @@ go build -o build/bin/attacker ./cmd/attacker
 
 使用 `AI_MODEL=gpt-6.1-sol`、`AI_TOKEN_LIMIT_FIELD=max_completion_tokens`、`AI_REASONING_EFFORT=low`。`AI_MAX_TOKENS` 通过所选字段发送，该上限也包含模型的推理 token。本实验验收使用 4096 token、60 秒请求超时、目标提前 11 slots。
 
-每节点设置 `AI_MAX_ROUNDS=2`、`AI_DRY_RUN=true`，请求结束后自动停止模型调用。`/v1/ai/status` 包含 `dry_run`、`completed_rounds`、`round_limit`；每轮审计中的状态 `validated` 表示格式、作用范围、动作和时效校验通过，`error` 表示该轮失败。最终 `completed` 只表示达到轮数上限，需查看每轮状态确认是否通过。
+每节点设置 `AI_MAX_ROUNDS=2`、`AI_DRY_RUN=true`，请求结束后自动停止模型调用。`/v1/ai/status` 包含 `dry_run`、`completed_rounds`、`round_limit`；每轮审计中的状态 `validated` 表示格式、作用范围、动作和时效校验通过，`error` 表示该轮失败。最终 `completed` 表示达到轮数上限或目标窗口已结束，需查看每轮状态确认是否通过。
 
 审计额外保存 `elapsed_ms` 和不含凭据的 `request_config`。重新启动进程会重新计数；如需停止以后重启自动发起测试，可暂时清空 `AI_MODEL`。`AI_STRATEGY=ai-selfish` 写在节点 env 中，`manage.py reload` 会据此选择策略。
 
@@ -74,7 +78,7 @@ go build -o build/bin/attacker ./cmd/attacker
 
 模型输入仅保留与收益相关的 12 项链常量。逐 slot 收益保留所有验证者的余额、epoch、已记账 proposer/sync 值、临时 attestation 值、累计估计及职责状态；收益估计字段名精简为 `epoch_estimate_gwei`。每个 slot 原始详细数据仍在完整 observation 中；已发给模型的精简输入保存在 JSONL。已 finalized 的 attestation 奖励单独提供，不代表完整净收益。查询 epoch 不晚于 finalized checkpoint epoch 减 2，并要求奖励 API 自身返回 finalized=true；API 不确认时 available=false，不把 checkpoint 的 finality 错套到该 epoch 的奖励。`not_due` 不表示漏投；epoch 切换不直接差分累计估计。
 
-`decision_history` 只保存当前服务进程内最近 16 次决策，重启不会自动恢复模型记忆。反馈包括 dry-run/未安装/尚未到目标的状态、实际 Hook 返回及 canonical 投票收录/出块计数；不声称因果收益归因。空动作可能没有额外 Hook 事件，零收录计数也不证明失败。
+`decision_history` 只保存当前服务进程内最近若干次（默认上限 64）决策，重启不会自动恢复模型记忆。反馈包括 dry-run/未安装/尚未到目标的状态、实际 Hook 返回及 canonical 投票收录/出块计数；不声称因果收益归因。空动作可能没有额外 Hook 事件，零收录计数也不证明失败。
 
 1863 的限时实验工具：
 

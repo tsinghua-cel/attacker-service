@@ -15,6 +15,9 @@ import (
 )
 
 func TestDeepSeekEth(t *testing.T) {
+	if os.Getenv("TEST_LIVE_AI") != "1" {
+		t.Skip("requires TEST_LIVE_AI=1 and a configured provider")
+	}
 	prompts, err := os.ReadFile("prompt.txt")
 	if err != nil {
 		t.Fatalf("read prompt.txt failed: %v", err)
@@ -32,7 +35,7 @@ func TestDeepSeekEth(t *testing.T) {
 	} else {
 		fmt.Printf("first response: %s\n", content)
 	}
-	for {
+	for i := 0; i < 2; i++ {
 		time.Sleep(3 * time.Second)
 		feedback := fmt.Sprintf("[\"loss rate of honest validators\": \"%s\",\"loss rate of Byzantine validators\": \"%s\"]",
 			fmt.Sprintf("%f", rand.Float64()), fmt.Sprintf("%f", rand.Float64()))
@@ -47,12 +50,15 @@ func TestDeepSeekEth(t *testing.T) {
 	}
 }
 func TestSession(t *testing.T) {
+	if os.Getenv("TEST_LIVE_AI") != "1" {
+		t.Skip("requires TEST_LIVE_AI=1 and a configured provider")
+	}
 	key := os.Getenv("OPENAI_API_KEY")
 	url := os.Getenv("OPENAI_BASE_URL")
 	ai := GetAI("openai", key, url)
 
 	session := ai.NewSession(context.TODO(), openai.GPT4oMini)
-	for {
+	for i := 0; i < 2; i++ {
 		content, err := session.Ask("what's your name")
 		if err != nil {
 			t.Error("session.Ask() failed")
@@ -71,6 +77,9 @@ func TestSession(t *testing.T) {
 }
 
 func TestGenerateStrategy(t *testing.T) {
+	if os.Getenv("TEST_LIVE_AI") != "1" {
+		t.Skip("requires TEST_LIVE_AI=1 and a configured provider")
+	}
 	prompt := `
 You are a penetration test expert who knows a lot about the principles of blockchain attacks 
 and has extensive knowledge of the Ethereum PoS consensus algorithm. 

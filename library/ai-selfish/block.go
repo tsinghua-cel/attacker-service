@@ -23,6 +23,7 @@ func systemPrompt() string {
 }
 
 type decisionInput struct {
+	RewardView    string                 `json:"reward_view"`
 	SchemaVersion string                 `json:"schema_version"`
 	Timing        map[string]interface{} `json:"timing"`
 	DataQuality   coverage               `json:"data_quality"`

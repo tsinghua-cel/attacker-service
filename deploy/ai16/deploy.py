@@ -16,58 +16,63 @@ base.SUBNET='10.186.18.0/24'
 base.REF=ROOT/'fresh-reference'
 EGRESS='attacker-ai16-20261210-egress'
 
-def start_clients(config,genesis):
+def start_clients(config,genesis, *, root=ROOT, stage1=False):
+    subnet = base.SUBNET.rsplit('.', 1)[0]
+    fresh = base.ROOT
+    strategy = 'ai-selfish' if stage1 else 'ai'
+    project = 'stage1' if stage1 else 'fresh-20261210'
+    idle = ['--env', 'AI_MODEL=', '--env', 'LLM_MODEL='] if stage1 else []
     enodes=[]
     for i in range(1,17):
-        ip=f'10.186.18.{20+i}'
+        ip=f'{subnet}.{20+i}'
         info=base.wait_for(lambda:base.rpc(ip,'admin_nodeInfo',[]),f'geth {i}')
         key=info['enode'].split('://',1)[1].split('@',1)[0]
         enodes.append(f'enode://{key}@{ip}:30303')
     for i in range(1,17):
-        for other in {(i%16),((i+6)%16),((i+10)%16)}:base.rpc(f'10.186.18.{20+i}','admin_addPeer',[enodes[other]])
+        for other in {(i%16),((i+6)%16),((i+10)%16)}:base.rpc(f'{subnet}.{20+i}','admin_addPeer',[enodes[other]])
     for i in range(1,17):
-        folder=FRESH/f'data/beacon-{i:02d}';folder.mkdir(parents=True,exist_ok=True)
+        folder=fresh/f'data/beacon-{i:02d}';folder.mkdir(parents=True,exist_ok=True)
         key,peer_id=base.identity(i)
         args=['/app/beacon-chain','--datadir=/data','--min-sync-peers=0','--genesis-state=/config/genesis.ssz',
               '--chain-config-file=/config/config.yml','--interop-eth1data-votes','--bootstrap-node=',
-              '--no-discovery','--p2p-max-peers=32',f'--p2p-priv-hex={key}',f'--p2p-host-ip=10.186.18.{60+i}',
+              '--no-discovery','--p2p-max-peers=32',f'--p2p-priv-hex={key}',f'--p2p-host-ip={subnet}.{60+i}',
               '--contract-deployment-block=0','--chain-id=32383','--rpc-host=0.0.0.0','--grpc-gateway-host=0.0.0.0',
-              f'--execution-endpoint=http://10.186.18.{20+i}:8551','--accept-terms-of-use',
+              f'--execution-endpoint=http://{subnet}.{20+i}:8551','--accept-terms-of-use',
               '--jwt-secret=/config/jwtsecret','--suggested-fee-recipient=0x123463a4b065722e99115d6c222f267d9cabb524',
               '--minimum-peers-per-subnet=0']
         for other in range(1,17):
-            if other!=i:args+=['--peer',f'/ip4/10.186.18.{60+other}/tcp/13000/p2p/{base.identity(other)[1]}']
-        base.run('beacon',f'10.186.18.{60+i}',base.IMAGES['service'],args,index=i,
-                 volumes=[(ROOT/'bin/beacon-chain','/app/beacon-chain',True),(config,'/config',True),(folder,'/data',False),(folder,'/root/beacondata',False)],
-                 env={'ATTACKER_SERVICE_URL':f'http://10.186.18.{140+i}:19000'})
+            if other!=i:args+=['--peer',f'/ip4/{subnet}.{60+other}/tcp/13000/p2p/{base.identity(other)[1]}']
+        base.run('beacon',f'{subnet}.{60+i}',base.IMAGES['service'],args,index=i,
+                 volumes=[(root/'bin/beacon-chain','/app/beacon-chain',True),(config,'/config',True),(folder,'/data',False),(folder,'/root/beacondata',False)],
+                 env={'ATTACKER_SERVICE_URL':f'http://{subnet}.{140+i}:19000'})
     base.wait_for(lambda:'mysqld is alive' in base.docker('exec',base.name('mysql'),'sh','-c','MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysqladmin ping --silent'),'MySQL')
     template=(config/'attacker.toml').read_text()
     for i in range(1,17):
-        text=template.replace('http://10.186.18.21:8545',f'http://10.186.18.{20+i}:8545')
-        text='\n'.join(f'{line.split("=")[0].strip()} = "http://10.186.18.{60+i}:3500"' if line.startswith(('beacon_rpc','honest_beacon_rpc')) else line for line in text.splitlines())+'\n'
+        text=template.replace(f'http://{subnet}.21:8545',f'http://{subnet}.{20+i}:8545')
+        text='\n'.join(f'{line.split("=")[0].strip()} = "http://{subnet}.{60+i}:3500"' if line.startswith(('beacon_rpc','honest_beacon_rpc')) else line for line in text.splitlines())+'\n'
         path=config/f'node-{i:02d}.toml';path.write_text(text);path.chmod(0o600)
-        folder=FRESH/f'data/attacker-{i:02d}';(folder/'ai').mkdir(parents=True,exist_ok=True)
-        env=ROOT/f'env/node-{i:02d}.env';env.parent.mkdir(exist_ok=True)
+        folder=fresh/f'data/attacker-{i:02d}';(folder/'ai').mkdir(parents=True,exist_ok=True)
+        env=root/f'env/node-{i:02d}.env';env.parent.mkdir(exist_ok=True)
         if not env.exists():
             env.write_text(f'AI_NODE_ID=node-{i:02d}\nAI_BASE_URL=\nAI_API_KEY=\nAI_TOKEN=\nAI_MODEL=\nAI_ROUND_SLOTS=16\nAI_REQUEST_TIMEOUT_SECONDS=45\nAI_MAX_TOKENS=2048\nAI_DATA_DIR=/data/ai\n');env.chmod(0o600)
-        base.run('attacker',f'10.186.18.{140+i}',base.IMAGES['service'],[
-            '/app/attacker','--config=/config/attacker.toml','--strategy=ai',f'--min-hack-idx={i-1}',f'--max-hack-idx={i-1}',
-            f'--project-id=ai16-node{i:02d}-fresh-20261210','--loglevel=info'],index=i,
-            volumes=[(ROOT/'bin/attacker','/app/attacker',True),(path,'/config/attacker.toml',True),(folder,'/data',False),('/etc/ssl/certs','/etc/ssl/certs',True)],
-            extra=['--env-file',str(env)])
+        base.run('attacker',f'{subnet}.{140+i}',base.IMAGES['service'],[
+            '/app/attacker','--config=/config/attacker.toml',f'--strategy={strategy}',f'--min-hack-idx={i-1}',f'--max-hack-idx={i-1}',
+            f'--project-id=ai16-node{i:02d}-{project}','--loglevel=info'],index=i,
+            volumes=[(root/'bin/attacker','/app/attacker',True),(path,'/config/attacker.toml',True),(folder,'/data',False),('/etc/ssl/certs','/etc/ssl/certs',True)],
+            extra=['--env-file',str(env),*idle])
         base.docker('network','connect','--gw-priority','1',EGRESS,base.name('attacker',i))
     for i in range(1,17):
-        folder=FRESH/f'data/validator-{i:02d}';folder.mkdir(parents=True,exist_ok=True)
-        base.run('validator',f'10.186.18.{100+i}',base.IMAGES['prysm'],[
+        folder=fresh/f'data/validator-{i:02d}';folder.mkdir(parents=True,exist_ok=True)
+        base.run('validator',f'{subnet}.{100+i}',base.IMAGES['prysm'],[
             '--datadir=/data','--accept-terms-of-use','--interop-num-validators=1',f'--interop-start-index={i-1}',
-            '--chain-config-file=/config/config.yml',f'--beacon-rpc-provider=10.186.18.{60+i}:4000',
+            '--chain-config-file=/config/config.yml',f'--beacon-rpc-provider={subnet}.{60+i}:4000',
             '--suggested-fee-recipient=0x123463a4b065722e99115d6c222f267d9cabb524'],index=i,
-            volumes=[(config,'/config',True),(folder,'/data',False)],env={'ATTACKER_SERVICE_URL':f'http://10.186.18.{140+i}:19000'},
+            volumes=[(config,'/config',True),(folder,'/data',False)],env={'ATTACKER_SERVICE_URL':f'http://{subnet}.{140+i}:19000'},
             memory='1g',cpus='1',extra=['--entrypoint','/usr/bin/validator'])
     manifest={'experiment':base.NETWORK,'prefix':base.PREFIX,'nodes':16,'validators':16,'attacker_services':16,
               'seconds_per_slot':6,'slots_per_epoch':16,'genesis_timestamp':int(genesis['timestamp'],16),
-              'strategy':'ai','provider_configured':False,'env_dir':str(ROOT/'env'),'fresh_data_dir':str(FRESH/'data')}
-    (FRESH/'deployment.json').write_text(json.dumps(manifest,indent=2))
+              'strategy':strategy,'subnet_prefix':subnet,'root':str(root),'project':project,'provider_configured':False,'env_dir':str(root/'env'),'fresh_data_dir':str(fresh/'data')}
+    (fresh/'deployment.json').write_text(json.dumps(manifest,indent=2))
     print(json.dumps(manifest,indent=2),flush=True)
 
 if __name__=='__main__':

@@ -108,6 +108,7 @@ def main():
                 if ipaddress.ip_network(SUBNET).overlaps(ipaddress.ip_network(config['Subnet'])):
                     raise RuntimeError(f'Subnet conflicts with {network["Name"]}')
     docker('network', 'create', '--internal', '--subnet', SUBNET, '--label', f'experiment={NETWORK}', NETWORK)
+    subnet_prefix = SUBNET.rsplit('.', 1)[0]
     config = ROOT / 'config'
     config.mkdir(exist_ok=True)
     chain = (REF / 'config.yml').read_text()
@@ -123,17 +124,17 @@ def main():
     credentials.chmod(0o600)
     service_config = f'''rpc_port = 19000
 http_port = 19100
-execute_rpc = "http://10.186.18.21:8545"
-beacon_rpc = "http://10.186.18.61:3500"
-honest_beacon_rpc = "http://10.186.18.62:3500"
-dbconnect = "eth:{password}@tcp(10.186.18.3:3306)/eth"
+execute_rpc = "http://{subnet_prefix}.21:8545"
+beacon_rpc = "http://{subnet_prefix}.61:3500"
+honest_beacon_rpc = "http://{subnet_prefix}.62:3500"
+dbconnect = "eth:{password}@tcp({subnet_prefix}.3:3306)/eth"
 swag_host = "127.0.0.1:19100"
 enable_feedback = false
 '''
     (config / 'attacker.toml').write_text(service_config)
     (config / 'attacker.toml').chmod(0o600)
     (ROOT / 'data/mysql').mkdir(parents=True, exist_ok=True)
-    run('mysql', '10.186.18.3', IMAGES['mysql'], ['--default-authentication-plugin=mysql_native_password'],
+    run('mysql', f'{subnet_prefix}.3', IMAGES['mysql'], ['--default-authentication-plugin=mysql_native_password'],
         volumes=[(ROOT / 'data/mysql','/var/lib/mysql',False)], extra=['--env-file',str(credentials)])
 
     def initialize(index):
@@ -162,12 +163,12 @@ enable_feedback = false
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         list(pool.map(init_geth, range(1,17)))
     for index in range(1,17):
-        run('geth',f'10.186.18.{20+index}',IMAGES['geth'],[
+        run('geth',f'{subnet_prefix}.{20+index}',IMAGES['geth'],[
             '--datadir=/data','--networkid=32383','--syncmode=full','--cache=256',
             '--http','--http.addr=0.0.0.0','--http.vhosts=*','--http.api=eth,net,web3,admin',
             '--authrpc.addr=0.0.0.0','--authrpc.port=8551','--authrpc.vhosts=*',
             '--authrpc.jwtsecret=/config/jwtsecret','--nodiscover','--maxpeers=20',
-            '--netrestrict=10.186.18.0/24'], index=index,
+            f'--netrestrict={SUBNET}'], index=index,
             volumes=[(config,'/config',True),(ROOT/f'data/geth-{index:02d}','/data',False)],
             extra=['--entrypoint','geth'])
     start_clients(config, genesis)
