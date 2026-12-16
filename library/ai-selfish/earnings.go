@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"maps"
+	"math/big"
 	"slices"
 	"strconv"
 )
@@ -11,6 +12,10 @@ import (
 type earningsSample struct {
 	HeadSlot   *int64              `json:"head_slot"`
 	Validators []validatorEarnings `json:"validators"`
+}
+
+type participationComponent struct {
+	Included *bool `json:"included"`
 }
 
 type validatorEarnings struct {
@@ -25,10 +30,8 @@ type validatorEarnings struct {
 		Sync     *string `json:"sync_committee_net_gwei"`
 	} `json:"credited_current_epoch"`
 	Attestation struct {
-		Net        *string `json:"net_gwei"`
-		Components map[string]struct {
-			Included *bool `json:"included"`
-		} `json:"components"`
+		Net        *string                           `json:"net_gwei"`
+		Components map[string]participationComponent `json:"components"`
 	} `json:"attestation_estimate"`
 	Unavailable       string `json:"unavailable_reason"`
 	CreditUnavailable string `json:"credit_unavailable_reason"`
@@ -79,6 +82,140 @@ func amount(value *string) any {
 		return n
 	}
 	return *value
+}
+
+type slotRewards struct {
+	Prop [][]any `json:"prop,omitempty"`
+	Att  [][]any `json:"att,omitempty"`
+	Sync any     `json:"sync,omitempty"`
+}
+
+// A missing credit is unknown, even when the other endpoint is zero.
+func creditDelta(now, before *string) any {
+	if now == nil || before == nil {
+		return nil
+	}
+	a, ok := new(big.Int).SetString(*now, 10)
+	if !ok {
+		return nil
+	}
+	b, ok := new(big.Int).SetString(*before, 10)
+	if !ok {
+		return nil
+	}
+	delta := a.Sub(a, b).String()
+	return amount(&delta)
+}
+
+type rewardState struct {
+	prop, sync, net *string
+	flags           any
+	state           string
+}
+
+type rewardSnapshot map[int64]rewardState
+
+// A lagging head from the prior epoch cannot be used as a baseline.
+// Validator order can change between Beacon API responses.
+func (in *decisionInput) rewardSnapshot(s observedSlot, slotsPerEpoch int64) rewardSnapshot {
+	epoch := s.Slot / slotsPerEpoch
+	sample := s.Earnings
+	if sample == nil || (sample.HeadSlot != nil && *sample.HeadSlot/slotsPerEpoch != epoch) {
+		return nil
+	}
+	rows := make(rewardSnapshot)
+	for _, v := range sample.Validators {
+		id, err := v.Index.Int64()
+		if err != nil || id < 0 || (v.Epoch != nil && *v.Epoch != epoch) {
+			continue
+		}
+		if in.RewardView == "self_only" && id != int64(in.Self) {
+			continue
+		}
+		rows[id] = rewardState{v.Credits.Proposer, v.Credits.Sync, v.Attestation.Net, v.flags(), v.State}
+	}
+	return rows
+}
+
+func (v rewardState) participationChanged(prev rewardState) bool {
+	flagsChanged := v.flags != nil && prev.flags != nil && v.flags != prev.flags
+	stateChanged := v.state != "" && prev.state != "" && v.state != prev.state
+	return flagsChanged || stateChanged
+}
+
+// Zero counts for uniformity but never needs its own row.
+type syncDeltas struct {
+	rows  [][]any
+	first any
+	mixed bool
+}
+
+func (d *syncDeltas) add(id int64, delta any) {
+	if delta == nil {
+		return
+	}
+	if d.first == nil {
+		d.first = delta
+	} else if delta != d.first {
+		d.mixed = true
+	}
+	if delta != int64(0) {
+		d.rows = append(d.rows, []any{id, delta})
+	}
+}
+
+func (d syncDeltas) compact() any {
+	if d.mixed {
+		return d.rows
+	}
+	if len(d.rows) == 0 {
+		return nil
+	}
+	return d.first
+}
+
+func (in *decisionInput) addSlotRewards(entry *modelSlot, current, previous rewardSnapshot, reset bool) {
+	var rewards slotRewards
+	var syncs syncDeltas
+	for _, id := range slices.Sorted(maps.Keys(current)) {
+		v := current[id]
+		prev, ok := previous[id]
+		if reset {
+			// The epoch starts independently of the shrinking older window.
+			zero := "0"
+			prev = rewardState{prop: &zero, sync: &zero, flags: "---", state: "not_due"}
+		} else if !ok {
+			continue
+		}
+		prop := creditDelta(v.prop, prev.prop)
+		if prop == int64(0) {
+			prop = nil
+		}
+		syncs.add(id, creditDelta(v.sync, prev.sync))
+		attChanged := v.participationChanged(prev)
+		if in.RewardView == "self_only" {
+			// The snapshot contains at most one validator in this view.
+			sync := syncs.compact()
+			if prop != nil || attChanged || sync != nil {
+				var flags, net any
+				if attChanged {
+					flags, net = v.flags, amount(v.net)
+				}
+				in.SelfSlotRewards = append(in.SelfSlotRewards, []any{entry.Slot, prop, flags, net, sync})
+			}
+			return
+		}
+		if prop != nil {
+			rewards.Prop = append(rewards.Prop, []any{id, prop})
+		}
+		if attChanged {
+			rewards.Att = append(rewards.Att, []any{id, v.flags, amount(v.net)})
+		}
+	}
+	rewards.Sync = syncs.compact()
+	if len(rewards.Prop) > 0 || len(rewards.Att) > 0 || rewards.Sync != nil {
+		entry.Rewards = &rewards
+	}
 }
 
 // All epochs in a request use the same columns, advertised once in network.

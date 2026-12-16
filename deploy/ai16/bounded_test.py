@@ -127,7 +127,7 @@ def request_matches(record, inp):
     try:
         system, user = record['request']['messages']
         dynamic = json.loads(user['content'])
-        if inp.get('schema_version') != '5.1':
+        if inp.get('schema_version') not in ('5.1', '5.2'):
             return dynamic == inp
         if system['role'] != 'system' or user['role'] != 'user':
             return False
@@ -167,7 +167,7 @@ def verify(manifest):
             if q['window_slots'] != 32 or q['earnings_slots'] != 32:
                 failures.append('incomplete earnings history')
             history = inp.get('decision_history', [])
-            if inp.get('schema_version') in ('5.0', '5.1'):
+            if inp.get('schema_version') in ('5.0', '5.1', '5.2'):
                 has_previous = any(d[0] == previous_uid[:8] for d in history) if previous_uid else False
                 feedback = [dict(zip(('state', 'hooks', 'votes', 'blocks'), d[5:9])) for d in history]
             else:

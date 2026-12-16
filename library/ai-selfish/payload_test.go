@@ -46,12 +46,17 @@ func payloadFixture(t *testing.T, current int64) (observationInput, []pastDecisi
 				state = "due_now"
 			}
 			flag := object{"included": duty < s}
+			prop := int64(0)
+			if duty <= s {
+				prop = 351134 + v
+			}
+			sync := -2784 * (s%16 + 1)
 			rows = append(rows, object{
 				"validator_index": v, "epoch": s / 16, "balance_gwei": fmt.Sprint(32000000000 + s*1000 + v),
 				"attestation_duty_slot": duty, "attestation_duty_state": state,
-				"credited_current_epoch":                     object{"proposer_gwei": "14242", "sync_committee_net_gwei": "3200"},
+				"credited_current_epoch":                     object{"proposer_gwei": fmt.Sprint(prop), "sync_committee_net_gwei": fmt.Sprint(sync)},
 				"attestation_estimate":                       object{"net_gwei": "89261", "components": object{"source": flag, "target": flag, "head": flag}},
-				"estimated_current_epoch_consensus_net_gwei": "106703",
+				"estimated_current_epoch_consensus_net_gwei": fmt.Sprint(prop + sync + 89261),
 			})
 		}
 		checkpoint := func(e int64) object { return object{"epoch": fmt.Sprint(e), "root": fixtureRoot(e * 16)} }
@@ -71,7 +76,7 @@ func payloadFixture(t *testing.T, current int64) (observationInput, []pastDecisi
 	return obs, history
 }
 
-func fixturePayload(t *testing.T, current int64, self int, role string, finalized bool) (string, json.RawMessage, json.RawMessage) {
+func fixturePayload(t *testing.T, current int64, self int, role, view string, finalized bool) (string, json.RawMessage, json.RawMessage) {
 	obs, history := payloadFixture(t, current)
 	if len(obs.Recent) <= 180000 {
 		t.Fatalf("undersized raw window: %d bytes", len(obs.Recent))
@@ -81,7 +86,7 @@ func fixturePayload(t *testing.T, current int64, self int, role string, finalize
 	if !finalized {
 		obs.Finalized = json.RawMessage(`{"epoch":112,"available":false,"scope":"attestation rewards only","unavailable_reason":"reward API unavailable, empty, or not finalized"}`)
 	}
-	in, err := compactObservation(obs, "all", self, history)
+	in, err := compactObservation(obs, view, self, history)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,39 +111,51 @@ func fixturePayload(t *testing.T, current int64, self int, role string, finalize
 func TestPayloadSize(t *testing.T) {
 	t.Setenv("AI_ALLOW_MS_DELAY", "false")
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
-	var baseline string
-	for current := int64(176); current < 192; current++ {
-		for _, node := range []struct {
-			self int
-			role string
-		}{{2, "attester"}, {7, "proposer"}} {
-			system, user, merged := fixturePayload(t, current, node.self, node.role, true)
-			if baseline == "" {
-				baseline = system
+	for _, view := range []string{"all", "self_only"} {
+		t.Run(view, func(t *testing.T) {
+			var baseline string
+			wantRewards := 16
+			if view == "self_only" {
+				wantRewards = 0
 			}
-			if system != baseline {
-				t.Fatalf("system changed at slot %d for v%d", current, node.self)
-			}
-			t.Logf("slot %d v%d %s: system %d bytes, user %d bytes", current, node.self, node.role, len(system), len(user))
-			if len(user) >= 7600 {
-				t.Fatal("full reward fixture exceeded its dynamic budget")
-			}
-			attester := bytes.Contains(user, []byte(`"AttestBeforeSign":true`))
-			proposer := bytes.Contains(user, []byte(`"BlockBeforeSign":true`))
-			if attester != (node.role == "attester") || proposer != (node.role == "proposer") {
-				t.Fatal("role mask incorrect")
-			}
-			for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(160), `"recent_slots":`, `"receipt_ms":`, `"receipt_src":`} {
-				if bytes.Contains(merged, []byte(field)) {
-					t.Fatal(field)
+			for current := int64(176); current < 192; current++ {
+				for self := 2; self < 16; self++ {
+					role := "attester"
+					if self%2 == 1 {
+						role = "proposer"
+					}
+					system, user, merged := fixturePayload(t, current, self, role, view, true)
+					if baseline == "" {
+						baseline = system
+						if strings.Count(system, `"rewards":`) != wantRewards || strings.Contains(system, `"self_slot_rewards":`) {
+							t.Fatal("wrong shared slot rewards")
+						}
+					}
+					if system != baseline {
+						t.Fatalf("system changed at slot %d for v%d", current, self)
+					}
+					t.Logf("%s slot %d v%d %s: system %d bytes, user %d bytes", view, current, self, role, len(system), len(user))
+					if len(user) >= 9200 {
+						t.Fatal("full reward fixture exceeded its dynamic budget")
+					}
+					attester := bytes.Contains(user, []byte(`"AttestBeforeSign":true`))
+					proposer := bytes.Contains(user, []byte(`"BlockBeforeSign":true`))
+					if attester != (role == "attester") || proposer != (role == "proposer") {
+						t.Fatal("role mask incorrect")
+					}
+					for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(160), `"recent_slots":`, `"receipt_ms":`, `"receipt_src":`} {
+						if bytes.Contains(merged, []byte(field)) {
+							t.Fatal(field)
+						}
+					}
+				}
+				// Finalization can change independently of the epoch and the validator.
+				system, user, _ := fixturePayload(t, current, 2, "attester", view, false)
+				if system != baseline || len(user) >= 8600 {
+					t.Fatalf("unavailable finalized rewards at %d: system changed or user too large (%d)", current, len(user))
 				}
 			}
-		}
-		// Finalization can change independently of the epoch and the validator.
-		system, user, _ := fixturePayload(t, current, 2, "attester", false)
-		if system != baseline || len(user) >= 7000 {
-			t.Fatalf("unavailable finalized rewards at %d: system changed or user too large (%d)", current, len(user))
-		}
+		})
 	}
 }
 
@@ -147,7 +164,7 @@ func TestSplitRoundLog(t *testing.T) {
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
 	path := filepath.Join(t.TempDir(), "rounds.jsonl")
 	t.Setenv("AI_ROUND_LOG_FILE", path)
-	system, user, merged := fixturePayload(t, 181, 7, "proposer", true)
+	system, user, merged := fixturePayload(t, 181, 7, "proposer", "all", true)
 	if err := roundlog.AppendWithUsage(compatible.Config{}, system, user, merged, "", types.Strategy{}, types.AIStatus{}, "ai-selfish", 7, time.Now(), 0, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -224,12 +241,26 @@ func TestSharedChainAcrossAgents(t *testing.T) {
 				t.Fatal("wrong previous earnings placement", tc, v)
 			}
 			if tc.view == "self_only" {
-				if strings.Contains(shared, `"rows":`) || bytes.Contains(user, []byte(`"finalized_attestation_rewards"`)) {
+				if strings.Contains(shared, `"rows":`) || strings.Contains(shared, `"rewards":`) ||
+					bytes.Contains(user, []byte(`"rewards":`)) || bytes.Contains(user, []byte(`"finalized_attestation_rewards"`)) {
 					t.Fatal("unexpected reward table", tc, v)
 				}
 				var dynamic dynamicInput
 				if err := json.Unmarshal(user, &dynamic); err != nil {
 					t.Fatal(err)
+				}
+				var want [][]any
+				for slot := int64(151); slot <= 181; slot++ {
+					var prop, flags, net any
+					if slot%16 == int64(v) {
+						prop, flags, net = 351134+v, "---", 89261
+					} else if slot%16 == int64(v+1) {
+						flags, net = "STH", 89261
+					}
+					want = append(want, []any{slot, prop, flags, net, -2784})
+				}
+				if got := fixtureJSON(t, dynamic.SelfSlotRewards); !bytes.Equal(got, fixtureJSON(t, want)) {
+					t.Fatalf("wrong self_slot_rewards for v%d: %s", v, got)
 				}
 				var final struct{ Rows [][]any }
 				if err := json.Unmarshal(dynamic.SelfFinalized, &final); err != nil {
@@ -295,16 +326,23 @@ func TestEpochWindowAndLocalReceipts(t *testing.T) {
 		if len(in.PrevEpochBlocks) != 16 || len(in.CurEpochBlocks) != int(current-175) || len(in.OlderBlocks) != int(191-current) || len(in.LocalReceipts.Rows) != 32 {
 			t.Fatal("window partition", current)
 		}
+		if got := string(fixtureJSON(t, in.LocalReceipts.Columns)); got != `["slot","id","proposer","ms","src"]` {
+			t.Fatal(got)
+		}
 		next := current - 31
 		for _, group := range [][]modelSlot{in.OlderBlocks, in.PrevEpochBlocks, in.CurEpochBlocks} {
 			for _, slot := range group {
+				missingBaseline := next == current-31 && next%16 != 0
+				if (slot.Rewards == nil) != missingBaseline {
+					t.Fatal("wrong reward boundary", next, slot.Rewards)
+				}
 				b := slot.Blocks[0]
 				r := in.LocalReceipts.Rows[next-current+31]
 				parent := fmt.Sprint(next - 1)
 				if next == current-31 || next == 160 {
 					parent = fixtureRoot(next - 1)[:10]
 				}
-				if slot.Slot != next || b.ID != fmt.Sprint(next) || b.Parent != parent || r[0] != next || r[1] != b.ID || r[2] != 126.7 || r[3] != "g" {
+				if slot.Slot != next || b.ID != fmt.Sprint(next) || b.Parent != parent || r[0] != next || r[1] != b.ID || r[2] != next%16 || r[3] != 126.7 || r[4] != "g" {
 					t.Fatal(next, slot, r)
 				}
 				next++
@@ -352,14 +390,23 @@ func TestPayloadTimingOptions(t *testing.T) {
 	obs, _ := payloadFixture(t, 181)
 	for _, view := range []string{"all", "self_only"} {
 		in, err := compactObservation(obs, view, 7, nil)
-		if err != nil || in.PrevEpochEarnings != nil || len(in.EpochEarnings) != 3 || in.LocalReceipts.Columns[4] != "el_mev" || in.LocalReceipts.Rows[0][4] != "127000" {
+		if err != nil || in.PrevEpochEarnings != nil || len(in.EpochEarnings) != 3 || string(fixtureJSON(t, in.LocalReceipts.Columns)) != `["slot","id","proposer","ms","src","el_mev"]` {
 			t.Fatal(view, err, in.LocalReceipts)
+		}
+		for _, row := range in.LocalReceipts.Rows {
+			var want any = "127000"
+			if view == "self_only" && row[2] != int64(7) {
+				want = nil
+			}
+			if row[5] != want {
+				t.Fatal(view, row)
+			}
 		}
 		if bytes.Contains(fixtureJSON(t, in.PrevEpochBlocks), []byte("el_mev")) || (view == "self_only" && (len(in.EpochEarnings[1].Rows) != 1 || in.Finalized != nil)) {
 			t.Fatal(view)
 		}
 	}
-	system, _, _ := fixturePayload(t, 181, 7, "proposer", true)
+	system, _, _ := fixturePayload(t, 181, 7, "proposer", "all", true)
 	if !strings.Contains(system, `"delayWithMilliSecond":{"max":12000`) || strings.Contains(system, `"prev_epoch_earnings"`) {
 		t.Fatal("timing rules")
 	}
@@ -414,7 +461,7 @@ func TestCompactForksAndGroupedVotes(t *testing.T) {
 	}
 	for _, want := range []string{
 		`"id":"30"`, `"parent":"30"`, `"id":"30#a"`,
-		`[30,"30",126.7,"g"]`, `[31,"31",1.6,"b"]`, `"canon":false`,
+		`[30,"30",3,126.7,"g"]`, `[31,"31",null,1.6,"b"]`, `"canon":false`,
 		`[29,0,[1,3,9],"30","0:30#a","1:30"]`,
 		`[29,1,[1],"30#a",null,null]`, `[29,1,null,"30#a",null,null,"unknown"]`,
 		`"votes":null`, `"votes":[]`, `"self_behavior":[[30,"hook_returned","a","","",null,0]]`,

@@ -14,11 +14,14 @@ go build -o build/bin/attacker ./cmd/attacker
 - `request_id`、`self_validator_index`、`current_slot`、`target_slot`、`strategy_level`：请求身份、观察截止 slot 和唯一目标 slot。
 - `network`：实际链参数（本实验 6 秒/slot、16 slots/epoch）、gwei 单位、收益估算规则和未覆盖项。
 - `prev_epoch_blocks`、`cur_epoch_blocks`、`older_blocks`：分别为上一 epoch、当前 epoch 和窗口内更早的区块及投票，各段升序。磁盘 `recent_slots` 仍为最近最多 32 个 slot 的完整观察。canonical 区块 ID 为 slot 字符串，竞争块按完整根排序后加 `#a`、`#b` 等后缀，当前及上一 epoch 引用更早的根时，始终使用含 `0x` 的前 10 个字符，即使该块仍在 `older_blocks` 中。窗口外的引用也采用此格式。
-- `local_receipts`：用 slot 和 ID 关联区块，接收时差按毫秒保留一位小数，g 表示 gossip，b 表示 block_processing。启用模拟 EL/MEV 时增加 `el_mev` 列。自己的执行事件单列在 `self_behavior`。
+- `all` 下，三段 slot 的 `rewards` 只列有变化的验证者，按编号升序。`prop` 为 `[[v,单块出块增量]]`，`att` 为参与标记或职责状态变化时的 `[[v,flags,当前临时投票净额]]`。已知的同步增量都相同时，`sync` 为单个整数，否则为非零的 `[[v,增量]]`。金额单位为 gwei。全零增量和无变化的字段省略，勿与 epoch 累计值重复计入。
+- epoch 首个 slot 从零记账，初始参与标记为 `---`，职责为 `not_due`。其余 slot 仅比较同一 epoch 的相邻采样。窗口从 epoch 中途开始、前一采样缺失或链头仍在上一 epoch 时，跳过无法计算的变化。
+- `self_only` 下，三段 slot 均省略 `rewards`。user 中的 `self_slot_rewards` 仅列自身有变化的 `[slot,prop_delta,flags,att_prov,sync_delta]`，未变或未知项填 `null`。
+- `local_receipts` 每行为 `[slot,id,proposer,ms,src]`，接收时差按毫秒保留一位小数，g 表示 gossip，b 表示 block_processing。启用模拟 EL/MEV 时增加 `el_mev` 列，`self_only` 下其他出块者的该列为 `null`。自己的执行事件单列在 `self_behavior`。
 - `epoch_earnings`：每个 epoch 保留窗口内最后一次真实采样，列顺序见 `network.legend.epoch_earnings`。全部收益可见且关闭模拟 EL/MEV 时，上一 epoch 单列在 `prev_epoch_earnings`。`self_only` 仅保留自身收益，已终局投票奖惩放在 `self_finalized_attestation_rewards`。
 - `action_rules` 列出所有 Hook、动作和延迟上限。`available_actions` 仅给出目标职责允许的 Hook 和已观察到的 canonical slot 整数列表。完整根用于内部校验。不开放 `rePackAttestation`。
 
-v5.1 把静态配置、动作规则、`prev_epoch_blocks` 和符合条件的 `prev_epoch_earnings` 作为只读 JSON 附在 system 消息末尾。同一配置和上一 epoch 观测下，整个 epoch 可跨节点复用该消息。user 消息提供其余动态字段，包括已终局奖励。JSONL 和每轮审计文件中的 `input` 保留两部分合并后的完整对象。
+v5.2 把静态配置、动作规则、`prev_epoch_blocks` 和符合条件的 `prev_epoch_earnings` 作为只读 JSON 附在 system 消息末尾。同一配置和上一 epoch 观测下，整个 epoch 可跨节点复用该消息。user 消息提供其余动态字段，包括已终局奖励。JSONL 和每轮审计文件中的 `input` 保留两部分合并后的完整对象。
 
 原始观察的 `estimated_current_epoch_consensus_net_gwei` 是本 epoch 累计估计，包括已记账 proposer/sync 奖惩和“若 epoch 此刻结束”的临时 attestation 净奖励。不能把相邻 slot 的累计值相加，也不能把 epoch 重置当作损失。历史 slot 未实际采到收益时为 null；新启动时会补查区块/投票，不会把最新收益伪装成历史收益。余额不是单轮利润，执行层费用/MEV、运行成本和部分 slashing 惩罚仍未计入，不能据此声称测得完整经济净收益。
 
@@ -81,7 +84,7 @@ v5.1 把静态配置、动作规则、`prev_epoch_blocks` 和符合条件的 `pr
 
 ## 职责驱动的 v5 输入与限时测试
 
-输入包含 `schema_version=5.1`、`timing`、`self_duties`、`target_duty`、`data_quality`、`execution_mode`、已终局投票奖励及非空的 `decision_history`。自身职责查询与采集 head 保持一致，head 变化时不发布该次职责；模型返回后再次验证新鲜职责。同一目标只请求一次，只允许该目标职责对应的 Hook。下一 epoch 的某类职责查询失败时显式标记未知，不伪造职责。
+输入包含 `schema_version=5.2`、`timing`、`self_duties`、`target_duty`、`data_quality`、`execution_mode`、已终局投票奖励及非空的 `decision_history`。自身职责查询与采集 head 保持一致，head 变化时不发布该次职责；模型返回后再次验证新鲜职责。同一目标只请求一次，只允许该目标职责对应的 Hook。下一 epoch 的某类职责查询失败时显式标记未知，不伪造职责。
 
 模型输入仅保留与收益相关的 12 项链常量。`epoch_earnings` 的 `est` 汇总已记账 proposer/sync 值及临时 attestation 值，启用模拟 EL/MEV 时加上 `el_mev`。每个 slot 原始详细数据仍在完整 observation 中；已发给模型的精简输入保存在 JSONL。已 finalized 的 attestation 奖励单独提供，不代表完整净收益。查询 epoch 不晚于 finalized checkpoint epoch 减 2，并要求奖励 API 自身返回 finalized=true；API 不确认时 available=false，不把 checkpoint 的 finality 错套到该 epoch 的奖励。`nd`（not_due）不表示漏投；epoch 切换不直接差分累计估计。
 

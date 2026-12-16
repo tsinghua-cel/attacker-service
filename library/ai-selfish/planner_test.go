@@ -63,7 +63,7 @@ func TestCompactInputKeepsMissingValuesAndSeparatesEarnings(t *testing.T) {
 	if len(constants) != 1 {
 		t.Fatal("unrelated constants retained")
 	}
-	if strings.Contains(string(r), `"earnings"`) || in.LocalReceipts.Rows[0][2] != nil || !strings.Contains(string(r), `"sync":"1/4"`) {
+	if strings.Contains(string(r), `"earnings"`) || in.LocalReceipts.Rows[0][3] != nil || !strings.Contains(string(r), `"sync":"1/4"`) {
 		t.Fatal(string(r))
 	}
 	if len(in.EpochEarnings) != 1 || string(fixtureJSON(t, in.EpochEarnings[0].Rows)) != `[[3,32000000000,null,"nd",null,100,-5,-20,75]]` {
@@ -205,7 +205,7 @@ func TestMEVObservation(t *testing.T) {
 		}
 	}
 	for i, want := range []any{"2000", "123000", "0", "2500000", nil, nil, nil, "0", nil} {
-		if val := in.LocalReceipts.Rows[i][4]; val != want {
+		if val := in.LocalReceipts.Rows[i][5]; val != want {
 			t.Fatal(i, val)
 		}
 	}
@@ -258,5 +258,90 @@ func TestMEVFullWindowAndLargeCredit(t *testing.T) {
 	}
 	if got := string(fixtureJSON(t, in.EpochEarnings[0].Rows)); got != `[[2,null,null,"unk",null,null,null,null,"18446744073709551614","18446744073709551613"]]` {
 		t.Fatal(got)
+	}
+}
+
+func TestSlotRewardDeltas(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
+	validator := func(id, prop, sync, state, flags, net string) validatorEarnings {
+		v := validatorEarnings{Index: json.Number(id), State: state}
+		v.Credits.Proposer, v.Credits.Sync, v.Attestation.Net = &prop, &sync, &net
+		v.Attestation.Components = make(map[string]participationComponent)
+		for i, key := range []string{"source", "target", "head"} {
+			included := flags[i] != '-'
+			v.Attestation.Components[key] = participationComponent{Included: &included}
+		}
+		return v
+	}
+	slot := func(n int64, rows ...validatorEarnings) observedSlot {
+		return observedSlot{Slot: n, Earnings: &earningsSample{Validators: rows}}
+	}
+	v2 := validator("2", "0", "-2784", "not_due", "---", "-100")
+	v7 := validator("7", "351134", "-2784", "due_now", "---", "-100")
+	v9 := validator("9", "0", "-2784", "not_due", "---", "-100")
+	first := slot(16, v9, v7, v2)
+	v2 = validator("2", "0", "-2784", "due_now", "---", "-100")
+	v7 = validator("7", "351134", "-2788", "pending_inclusion_or_missing", "ST-", "1200")
+	v9 = validator("9", "0", "-2781", "not_due", "---", "-200")
+	second := slot(17, v7, v2, v9)
+	// Same duty state, but a new flag. A net-only change for v9 is omitted.
+	v7 = validator("7", "551145", "-2788", "pending_inclusion_or_missing", "STH", "2264000")
+	third := slot(18, v2, v9, v7)
+	canonical := true
+	first.Blocks = []observedBlock{{Proposer: "7", Canonical: &canonical}}
+	third.Blocks = []observedBlock{{Proposer: "7", Canonical: &canonical}}
+	obs := observationInput{Network: json.RawMessage(`{"slots_per_epoch":16}`), Recent: fixtureJSON(t, []observedSlot{
+		slot(15, v7), first, second, third, slot(19, v7, v9, v2), slot(32, v2),
+	})}
+	all, err := compactObservation(obs, "all", 7, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{
+		`{"prop":[[7,351134]],"att":[[7,"---",-100]],"sync":-2784}`,
+		`{"att":[[2,"---",-100],[7,"ST-",1200]],"sync":[[7,-4],[9,3]]}`,
+		`{"prop":[[7,200011]],"att":[[7,"STH",2264000]]}`,
+		`null`,
+	} {
+		if got := string(fixtureJSON(t, all.PrevEpochBlocks[i].Rewards)); got != want {
+			t.Errorf("slot %d: got %s, want %s", i+16, got, want)
+		}
+	}
+	if all.PrevEpochEarnings == nil || all.PrevEpochEarnings.Rows[1][5] != int64(551145) || all.SelfSlotRewards != nil {
+		t.Fatal(all.PrevEpochEarnings, all.SelfSlotRewards)
+	}
+	self, err := compactObservation(obs, "self_only", 7, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(fixtureJSON(t, self.SelfSlotRewards)); got != `[[16,351134,"---",-100,-2784],[17,null,"ST-",1200,-4],[18,200011,"STH",2264000,null]]` {
+		t.Fatal(got)
+	}
+}
+
+func TestSlotRewardMissingBaseline(t *testing.T) {
+	obs := observationInput{Network: json.RawMessage(`{"slots_per_epoch":4}`), Recent: json.RawMessage(`[
+		{"slot":3,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"proposer_gwei":"90"}}]}},
+		{"slot":4,"earnings":{"head_slot":3,"validators":[{"validator_index":2,"epoch":0,"credited_current_epoch":{"proposer_gwei":"90"}}]}},
+		{"slot":5,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"proposer_gwei":"100"}}]}},
+		{"slot":7,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"proposer_gwei":"110"}}]}},
+		{"slot":8,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"proposer_gwei":"0"}}]}},
+		{"slot":9},
+		{"slot":10,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"proposer_gwei":"40"}}]}},
+		{"slot":11,"earnings":{"validators":[{"validator_index":2,"credited_current_epoch":{"sync_committee_net_gwei":"1"}},{"validator_index":3,"credited_current_epoch":{"proposer_gwei":"20"}}]}}
+	]`)}
+	for _, view := range []string{"all", "self_only"} {
+		in, err := compactObservation(obs, view, 2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if raw := string(fixtureJSON(t, in.dynamicInput)); strings.Contains(raw, `"rewards":`) || strings.Contains(raw, `"self_slot_rewards":`) {
+			t.Fatal(raw)
+		}
+		for _, s := range in.PrevEpochBlocks {
+			if s.Rewards != nil {
+				t.Fatal(s)
+			}
+		}
 	}
 }

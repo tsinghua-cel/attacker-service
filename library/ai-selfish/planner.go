@@ -35,7 +35,7 @@ type coverage struct {
 // constants and compact per-validator earnings to the model.
 func compactObservation(obs observationInput, view string, self int, history []pastDecision) (decisionInput, error) {
 	input := decisionInput{
-		sharedContext: sharedContext{SchemaVersion: "5.1", RewardView: view},
+		sharedContext: sharedContext{SchemaVersion: "5.2", RewardView: view},
 		dynamicInput:  dynamicInput{Self: self},
 		KnownRoots:    map[int64]string{},
 	}
@@ -84,10 +84,8 @@ func compactObservation(obs observationInput, view string, self int, history []p
 	recentLabels := blockIDs(slots[first:])
 	input.PrevEpochBlocks = []modelSlot{}
 	input.CurEpochBlocks = []modelSlot{}
-	input.LocalReceipts = receiptTable{Columns: []string{"slot", "id", "ms", "src"}, Rows: [][]any{}}
-	if mev != nil {
-		input.LocalReceipts.Columns = append(input.LocalReceipts.Columns, "el_mev")
-	}
+	input.LocalReceipts = receiptTable{Columns: receiptColumns(mev), Rows: [][]any{}}
+	var previous rewardSnapshot
 	for i, s := range slots {
 		labels := recentLabels
 		if i < first {
@@ -104,12 +102,18 @@ func compactObservation(obs observationInput, view string, self int, history []p
 			input.SelfBehavior = append(input.SelfBehavior, []any{s.Slot, e.Kind, uidPrefix(e.UID), e.Hook, e.Action, e.Command, e.DurationMS})
 		}
 		entry := modelSlot{Slot: s.Slot, Blocks: make([]modelBlock, 0, len(s.Blocks))}
+		current := input.rewardSnapshot(s, slotsPerEpoch)
+		if i == 0 || slots[i-1].Slot != s.Slot-1 {
+			previous = nil
+		}
+		input.addSlotRewards(&entry, current, previous, s.Slot%slotsPerEpoch == 0)
+		previous = current
 		hasReceipt := false
 		for _, b := range s.Blocks {
 			if b.canonical() && s.Slot <= input.Current && b.Root != "" {
 				input.KnownRoots[s.Slot] = b.Root
 			}
-			if input.LocalReceipts.add(s.Slot, b, mev) {
+			if input.addReceipt(s.Slot, b, mev) {
 				hasReceipt = true
 			}
 			if b.Unavailable != "" {
@@ -158,7 +162,8 @@ func compactNetwork(network map[string]any, mev *mevCredits) (json.RawMessage, e
 	network["legend"] = map[string]any{
 		"block_id":       "slot or slot#fork; external=10-char hex",
 		"votes":          "slot,committee,validators,head,source,target,reason?",
-		"local_receipts": "ms from slot start; g=gossip,b=block_processing",
+		"local_receipts": receiptColumns(mev),
+		"slot_rewards":   "prop:[[v,delta]],att:[[v,flags,att_prov]],sync:uniform delta or [[v,delta]] (gwei)",
 		"epoch_earnings": earningsColumns(mev),
 	}
 	if mev != nil && network["reward_rules"] == nil {

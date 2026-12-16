@@ -162,8 +162,9 @@ func integer(value json.Number) any {
 }
 
 type modelSlot struct {
-	Slot   int64        `json:"slot"`
-	Blocks []modelBlock `json:"blocks"`
+	Slot    int64        `json:"slot"`
+	Blocks  []modelBlock `json:"blocks"`
+	Rewards *slotRewards `json:"rewards,omitempty"`
 }
 
 type modelBlock struct {
@@ -189,7 +190,15 @@ type receiptTable struct {
 	Rows    [][]any  `json:"rows"`
 }
 
-func (t *receiptTable) add(slot int64, b observedBlock, mev *mevCredits) bool {
+func receiptColumns(mev *mevCredits) []string {
+	columns := []string{"slot", "id", "proposer", "ms", "src"}
+	if mev != nil {
+		columns = append(columns, "el_mev")
+	}
+	return columns
+}
+
+func (in *decisionInput) addReceipt(slot int64, b observedBlock, mev *mevCredits) bool {
 	var ms, source any
 	if b.Receipt != nil {
 		if value, ok := b.Receipt.MS.(float64); ok {
@@ -202,10 +211,15 @@ func (t *receiptTable) add(slot int64, b observedBlock, mev *mevCredits) bool {
 			source = "b"
 		}
 	}
-	row := []any{slot, b.ID, ms, source}
+	proposer := integer(b.Proposer)
+	row := []any{slot, b.ID, proposer, ms, source}
 	if mev != nil {
-		row = append(row, mev.creditBlock(slot, b))
+		var credit any
+		if in.RewardView == "all" || proposer == int64(in.Self) {
+			credit = mev.creditBlock(slot, b)
+		}
+		row = append(row, credit)
 	}
-	t.Rows = append(t.Rows, row)
+	in.LocalReceipts.Rows = append(in.LocalReceipts.Rows, row)
 	return ms != nil
 }

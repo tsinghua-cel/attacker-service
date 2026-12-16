@@ -96,7 +96,7 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 			t.Error(err)
 			return
 		}
-		if input.SchemaVersion != "5.1" || input.RewardView != "all" || input.ActionRules == nil || input.Network == nil {
+		if input.SchemaVersion != "5.2" || input.RewardView != "all" || input.ActionRules == nil || input.Network == nil {
 			t.Error("independent policy and protocol were not sent to the model")
 		}
 		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.CurEpochBlocks) == 0 {
@@ -195,6 +195,12 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 						!strings.Contains(string(in.Network), "el_mev_semantics") || len(in.EpochEarnings) != 1 || len(in.EpochEarnings[0].Rows) != 1 || in.EpochEarnings[0].Rows[0][9] != float64(11005) {
 						t.Errorf("unexpected timing game input: %s", wire.Messages[1].Content)
 					}
+					if got := string(fixtureJSON(t, in.SelfSlotRewards)); got != `[[32,17,null,null,-2]]` || in.CurEpochBlocks[0].Rewards != nil {
+						t.Errorf("unexpected self rewards: %s", got)
+					}
+					if got := string(fixtureJSON(t, in.LocalReceipts.Rows)); got != `[[32,"32",3,10.5,null,"11000"]]` {
+						t.Errorf("unexpected receipt: %s", got)
+					}
 					actions["BlockBeforeBroadCast"] = "delayWithMilliSecond:300"
 				}
 				reply := map[string]interface{}{"uid": in.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(in.Target, 10), Level: in.Level, Actions: actions}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: in.Self, AttackerStartSlot: int(in.Target), AttackerEndSlot: int(in.Target)}}}
@@ -221,7 +227,9 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			if timingGame {
 				b.recent = json.RawMessage(`[{"slot":32,
                     "blocks":[{"proposer_index":3,"canonical_at_observation":true,"node_receipt":{"since_slot_start_ms":10.5}}],
-                    "earnings":{"validators":[{"validator_index":3,"epoch":2,"estimated_current_epoch_consensus_net_gwei":"5"},{"validator_index":4,"epoch":2}]}
+                    "earnings":{"validators":[{"validator_index":3,"epoch":2,"estimated_current_epoch_consensus_net_gwei":"5",
+                    "credited_current_epoch":{"proposer_gwei":"17","sync_committee_net_gwei":"-2"}},
+                    {"validator_index":4,"epoch":2,"credited_current_epoch":{"proposer_gwei":"555"}}]}
                 }]`)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -269,7 +277,7 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 				t.Fatal("audit and journal inputs differ", err)
 			}
 			var sent decisionInput
-			if json.Unmarshal(record.Input, &sent) != nil || sent.SchemaVersion != "5.1" || sent.Network == nil ||
+			if json.Unmarshal(record.Input, &sent) != nil || sent.SchemaVersion != "5.2" || sent.Network == nil ||
 				sent.ActionRules == nil || sent.Available == nil || sent.TargetDuty.Slot != sent.Target {
 				t.Fatal("incomplete merged decision input")
 			}

@@ -37,6 +37,24 @@ def snapshots(run):
             yield json.load(source)
 
 
+def receipt_index(snapshot):
+    table = snapshot["local_receipts"]
+    columns = table.get("columns")
+    if not columns:
+        # Five columns can mean either legacy + MEV or v5.2 without MEV.
+        rows = table["rows"]
+        with_proposer = snapshot.get("schema_version") == "5.2" or any(
+            len(row) == 6 or (len(row) == 5 and isinstance(row[3], (int, float)))
+            for row in rows
+        )
+        columns = ["slot", "id", "proposer", "ms", "src"] if with_proposer else ["slot", "id", "ms", "src"]
+    receipts = {}
+    for row in table["rows"]:
+        receipt = dict(zip(columns, row))
+        receipts[int(receipt["slot"]), receipt["id"]] = receipt
+    return receipts
+
+
 def measurements(slots):
     """Key votes by original signed data and member, independent of aggregation."""
     receipts = None
@@ -53,23 +71,23 @@ def measurements(slots):
                 for group in ("older_blocks", "prev_epoch_blocks", "cur_epoch_blocks")
                 for entry in snapshot.get(group, [])
             )
-            receipts = {
-                (int(slot), block_id): ms
-                for slot, block_id, ms, *_ in snapshot["local_receipts"]["rows"]
-            }
+            receipts = receipt_index(snapshot)
     blocks, votes = {}, {}
     for entry in slots:
         s = int(entry["slot"])
         if cutoff is not None and s > cutoff:
             continue
         for b in entry.get("blocks") or []:
+            proposer = b.get("proposer", b.get("proposer_index"))
             if receipts is not None:
                 block_id = b["id"]
-                ms = receipts.get((s, block_id))
+                receipt = receipts.get((s, block_id), {})
+                ms = receipt.get("ms")
+                if receipt.get("proposer") is not None:
+                    proposer = receipt["proposer"]
             else:
                 block_id = b.get("root")
                 ms = b.get("receipt_ms", (b.get("node_receipt") or {}).get("since_slot_start_ms"))
-            proposer = b.get("proposer", b.get("proposer_index"))
             if ms is not None and proposer is not None:
                 blocks[s, int(proposer), block_id] = float(ms)
             for vote in b.get("votes") or []:

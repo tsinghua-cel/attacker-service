@@ -295,7 +295,7 @@ class Stage1(unittest.TestCase):
             args = settings(scenario)
             args.el_mev_rate, args.allow_ms_delay = 1000, True
             keys = {runner.overrides(args, v, 160)["AI_PROMPT_CACHE_KEY"] for v in range(2, 16)}
-            self.assertEqual(keys, {f"ai-selfish-v5-{view}-mev1000-ms1"})
+            self.assertEqual(keys, {f"ai-selfish-v52-{view}-mev1000-ms1"})
             self.assertNotIn("AI_PROMPT_CACHE_KEY", runner.overrides(args, 0, 160))
         for override in ("experiment", ""):
             argv = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1",
@@ -344,6 +344,32 @@ class Stage1(unittest.TestCase):
             self.assertIn(value, summary)
         self.assertIsNone(analysis.usage_totals([{"prompt_tokens": 0}])["usage"]["cache_hit_rate"])
 
+    def test_receipt_columns_by_version(self):
+        for version in ("5.0", "5.1", "5.2"):
+            for mev in (False, True):
+                for header in ("absent", "standard", "reordered"):
+                    with self.subTest(version=version, mev=mev, header=header):
+                        block = dict(id="17#a", votes=[[16, 0, [4], "16", None, None]])
+                        row = dict(slot=17, id="17#a")
+                        if version == "5.2":
+                            row["proposer"] = 7
+                        else:
+                            block["proposer"] = 7
+                        row.update(ms=234.5, src="g")
+                        if mev:
+                            row["el_mev"] = "12345"
+                        columns = list(row)
+                        if header == "reordered":
+                            columns.reverse()
+                        table = {"rows": [[row[k] for k in columns]]}
+                        if header != "absent":
+                            table["columns"] = columns
+                        snapshot = dict(schema_version=version, local_receipts=table,
+                                        cur_epoch_blocks=[dict(slot=17, blocks=[block])])
+                        arrivals, votes = analysis.measurements(snapshot)
+                        self.assertEqual(arrivals, {(17, 7, "17#a"): 234.5})
+                        self.assertEqual(list(votes.values()), [1])
+
     def test_v5_archive_measurements(self):
         run = fixture(self.root)
         vote = [254, 0, [0, 1], "254", "14:0x12345678", "15:240"]
@@ -372,7 +398,7 @@ class Stage1(unittest.TestCase):
         self.assertEqual(sorted(votes.values()), [1, 1, 2])
         path = run / "rounds/2.jsonl"
         records = list(analysis.lines(path))
-        for r in records:
+        for index, r in enumerate(records):
             del r["input"]["recent_slots"]
             inp = r["input"]
             inp.update(snapshot)
@@ -383,6 +409,16 @@ class Stage1(unittest.TestCase):
 
             inp.update(schema_version="5.1", network={"slots_per_epoch": 16}, action_rules={},
                        execution_mode="apply", memory_scope="test")
+            if index % 2:
+                inp["schema_version"] = "5.2"
+                proposers = {b["id"]: b["proposer"]
+                             for key in ("older_blocks", "prev_epoch_blocks", "cur_epoch_blocks")
+                             for slot in inp[key] for b in slot["blocks"]}
+                inp["local_receipts"] = {
+                    "columns": ["slot", "id", "proposer", "ms", "src", "el_mev"],
+                    "rows": [[slot, bid, proposers[bid], *rest]
+                             for slot, bid, *rest in snapshot["local_receipts"]["rows"]],
+                }
             shared = {k: inp[k] for k in ("schema_version", "reward_view", "execution_mode", "memory_scope",
                                          "network", "action_rules", "prev_epoch_blocks")}
             dynamic = {k: v for k, v in inp.items() if k not in shared}

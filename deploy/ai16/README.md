@@ -141,7 +141,7 @@ python3 stage1_analyze.py calibrate "$AI16_ROOT/stage1-runs/R1-C"
 
 `stage1-runs/<run_id>/` 中的 `observations/<validator>/<slot>.json.gz` 保存每个观察时点的完整滑窗。脚本每秒检查一次原子更新的本地文件。`chain_summary.json` 分别记录缺失快照和所有滑窗均未覆盖的 slot。`behavior/` 保存去重的安装和 Hook 事件，`rounds/` 保存原始模型日志。`duties.json` 包含预热在内的 16 个 epoch。最后一个计分 epoch 为 E 时，等待最终确定的检查点至少到 E+2，并检查奖励 API 的 finalized 标记。投票奖惩、提议者总额和同步委员会净额按所属 epoch 计入，余额只用于核对。结算失败保留在 `settlement.json` 的 pending 中。原始结算仅含共识层收益，不含运行成本。
 
-Stage 1 默认按 v5 收益视图、模拟 EL/MEV 费率和毫秒动作开关生成 14 个智能体共享的缓存键。可用 `--prompt-cache-key KEY` 指定，或用 `--prompt-cache-key ""` 关闭。分析兼容 v3、v4 和 v5 日志。`summary.json` 和 `summary.md` 仅汇总提供用量的请求，缓存命中率为缓存 token 总数除以输入 token 总数，每次调用只统计一次。
+Stage 1 默认按 v5.2（键前缀 `ai-selfish-v52-`）的收益视图、模拟 EL/MEV 费率和毫秒动作开关生成 14 个智能体共享的缓存键。可用 `--prompt-cache-key KEY` 指定，或用 `--prompt-cache-key ""` 关闭。分析兼容 v3、v4、v5、v5.1 和 v5.2 日志。`summary.json` 和 `summary.md` 仅汇总提供用量的请求，缓存命中率为缓存 token 总数除以输入 token 总数，每次调用只统计一次。
 
 ### 可选的毫秒延迟与模拟 EL/MEV
 

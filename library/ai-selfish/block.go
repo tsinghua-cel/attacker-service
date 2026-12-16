@@ -51,24 +51,25 @@ type sharedContext struct {
 }
 
 type dynamicInput struct {
-	CurEpochBlocks []modelSlot            `json:"cur_epoch_blocks"`
-	OlderBlocks    []modelSlot            `json:"older_blocks,omitempty"`
-	Finalized      json.RawMessage        `json:"finalized_attestation_rewards,omitempty"`
-	EpochEarnings  []epochTable           `json:"epoch_earnings"`
-	SelfFinalized  json.RawMessage        `json:"self_finalized_attestation_rewards,omitempty"`
-	LocalReceipts  receiptTable           `json:"local_receipts"`
-	SelfBehavior   [][]any                `json:"self_behavior,omitempty"`
-	Self           int                    `json:"self_validator_index"`
-	Level          int                    `json:"strategy_level"`
-	History        [][]any                `json:"decision_history,omitempty"`
-	Available      map[string]any         `json:"available_actions"`
-	DataQuality    coverage               `json:"data_quality"`
-	SelfDuties     types.AISchedule       `json:"self_duties"`
-	TargetDuty     types.AIDuty           `json:"target_duty"`
-	Current        int64                  `json:"current_slot"`
-	Target         int64                  `json:"target_slot"`
-	RequestID      string                 `json:"request_id"`
-	Timing         map[string]interface{} `json:"timing"`
+	CurEpochBlocks  []modelSlot            `json:"cur_epoch_blocks"`
+	OlderBlocks     []modelSlot            `json:"older_blocks,omitempty"`
+	Finalized       json.RawMessage        `json:"finalized_attestation_rewards,omitempty"`
+	EpochEarnings   []epochTable           `json:"epoch_earnings"`
+	SelfSlotRewards [][]any                `json:"self_slot_rewards,omitempty"`
+	SelfFinalized   json.RawMessage        `json:"self_finalized_attestation_rewards,omitempty"`
+	LocalReceipts   receiptTable           `json:"local_receipts"`
+	SelfBehavior    [][]any                `json:"self_behavior,omitempty"`
+	Self            int                    `json:"self_validator_index"`
+	Level           int                    `json:"strategy_level"`
+	History         [][]any                `json:"decision_history,omitempty"`
+	Available       map[string]any         `json:"available_actions"`
+	DataQuality     coverage               `json:"data_quality"`
+	SelfDuties      types.AISchedule       `json:"self_duties"`
+	TargetDuty      types.AIDuty           `json:"target_duty"`
+	Current         int64                  `json:"current_slot"`
+	Target          int64                  `json:"target_slot"`
+	RequestID       string                 `json:"request_id"`
+	Timing          map[string]interface{} `json:"timing"`
 }
 
 // Embedding keeps the journal and audit input flat and complete.
