@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"time"
 
 	"github.com/tsinghua-cel/attacker-service/types"
@@ -33,7 +34,11 @@ type coverage struct {
 // Retain the original complete observation on disk; send only decision-relevant
 // constants and compact per-validator earnings to the model.
 func compactObservation(obs observationInput, view string, self int, history []pastDecision) (decisionInput, error) {
-	input := decisionInput{SchemaVersion: "5.0", RewardView: view, Self: self, KnownRoots: map[int64]string{}}
+	input := decisionInput{
+		sharedContext: sharedContext{SchemaVersion: "5.1", RewardView: view},
+		dynamicInput:  dynamicInput{Self: self},
+		KnownRoots:    map[int64]string{},
+	}
 	var network map[string]any
 	var slots []observedSlot
 	if err := json.Unmarshal(obs.Network, &network); err != nil {
@@ -71,15 +76,23 @@ func compactObservation(obs observationInput, view string, self int, history []p
 	}
 	// Count real samples before selecting the last sample or filtering rows.
 	quality := coverage{WindowSlots: len(slots), Warnings: append([]string{}, obs.Warnings...)}
-	labels := blockIDs(slots)
 	epoch := input.Current / slotsPerEpoch
+	// Keep older_blocks internally linked, but never resolve E-1 or E
+	// references against the shrinking E-2 portion of the window.
+	first := sort.Search(len(slots), func(i int) bool { return slots[i].Slot >= (epoch-1)*slotsPerEpoch })
+	olderLabels := blockIDs(slots[:first])
+	recentLabels := blockIDs(slots[first:])
 	input.PrevEpochBlocks = []modelSlot{}
 	input.CurEpochBlocks = []modelSlot{}
 	input.LocalReceipts = receiptTable{Columns: []string{"slot", "id", "ms", "src"}, Rows: [][]any{}}
 	if mev != nil {
 		input.LocalReceipts.Columns = append(input.LocalReceipts.Columns, "el_mev")
 	}
-	for _, s := range slots {
+	for i, s := range slots {
+		labels := recentLabels
+		if i < first {
+			labels = olderLabels
+		}
 		if s.Earnings != nil && len(s.Earnings.Validators) > 0 {
 			quality.EarningsSlots++
 		}
@@ -143,7 +156,7 @@ func compactObservation(obs observationInput, view string, self int, history []p
 
 func compactNetwork(network map[string]any, mev *mevCredits) (json.RawMessage, error) {
 	network["legend"] = map[string]any{
-		"block_id":       "slot or slot#fork; external=hex",
+		"block_id":       "slot or slot#fork; external=10-char hex",
 		"votes":          "slot,committee,validators,head,source,target,reason?",
 		"local_receipts": "ms from slot start; g=gossip,b=block_processing",
 		"epoch_earnings": earningsColumns(mev),

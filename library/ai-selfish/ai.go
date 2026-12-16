@@ -207,7 +207,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		}
 		input.MemoryScope = fmt.Sprintf("current service process; last %d decisions", limit)
 		input.Timing = map[string]interface{}{"observed_at": obs.ObservedAt, "request_at": time.Now().UTC(), "wall_clock_slot": now, "observation_age_ms": time.Since(obs.ObservedAt).Milliseconds(), "target_start_at": time.Unix(chain.GenesisTime+start*seconds, 0).UTC(), "request_deadline": deadline, "provider_timeout_seconds": cfg.Timeout.Seconds()}
-		system, data, err := input.messages()
+		system, user, merged, err := input.messages()
 		if err != nil {
 			status.State = "error"
 			status.Error = "input serialization failed"
@@ -222,7 +222,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		}
 		callCtx, cancel := context.WithDeadline(ctx, deadline)
 		callStarted := time.Now()
-		content, usage, err := cfg.CompleteWithUsage(callCtx, system, data)
+		content, usage, err := cfg.CompleteWithUsage(callCtx, system, user)
 		elapsed := time.Since(callStarted).Milliseconds()
 		cancel()
 		var strategy types.Strategy
@@ -265,11 +265,11 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		completedRounds++
 		status.CompletedRounds = completedRounds
 		telemetry.SetAIStatus(status)
-		if err := roundlog.AppendWithUsage(cfg, system, data, content, strategy, status, "ai-selfish", p.MinValidatorIndex, callStarted, elapsed, usage); err != nil {
+		if err := roundlog.AppendWithUsage(cfg, system, user, merged, content, strategy, status, "ai-selfish", p.MinValidatorIndex, callStarted, elapsed, usage); err != nil {
 			log.WithError(err).Error("could not append AI round log")
 		}
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
-			audit := map[string]interface{}{"input": json.RawMessage(data), "response": content, "strategy": strategy, "status": status, "elapsed_ms": elapsed, "request_config": map[string]interface{}{"model": cfg.Model, "token_limit_field": cfg.TokenLimitField, "max_tokens": cfg.MaxTokens, "reasoning_effort": cfg.ReasoningEffort}}
+			audit := map[string]interface{}{"input": merged, "response": content, "strategy": strategy, "status": status, "elapsed_ms": elapsed, "request_config": map[string]interface{}{"model": cfg.Model, "token_limit_field": cfg.TokenLimitField, "max_tokens": cfg.MaxTokens, "reasoning_effort": cfg.ReasoningEffort}}
 			if usage != nil {
 				audit["usage"] = usage
 			}

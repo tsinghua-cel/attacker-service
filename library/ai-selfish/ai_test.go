@@ -12,7 +12,10 @@ import (
 )
 
 func testInput() decisionInput {
-	return decisionInput{RequestID: "round-1", Self: 3, Current: 31, Target: 40, Level: 0, MaxDelay: 12, KnownRoots: map[int64]string{30: "0xab"}}
+	return decisionInput{
+		dynamicInput: dynamicInput{RequestID: "round-1", Self: 3, Current: 31, Target: 40},
+		MaxDelay:     12, KnownRoots: map[int64]string{30: "0xab"},
+	}
 }
 func testResponse(actions map[string]string) string {
 	s := map[string]interface{}{"uid": "round-1", "slots": []types.SlotStrategy{{Slot: "40", Level: 0, Actions: actions}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: 3, AttackerStartSlot: 40, AttackerEndSlot: 40}}}

@@ -1,8 +1,11 @@
 package aiselfish
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -54,6 +57,27 @@ type roundAttacker struct {
 func (a roundAttacker) GetBackend() types.ServiceBackend      { return a.b }
 func (a roundAttacker) GetChainBaseInfo() types.ChainBaseInfo { return a.chain }
 func (a roundAttacker) UpdateStrategy(s types.Strategy) error { return a.b.UpdateStrategy(s) }
+
+type modelRequest struct {
+	Messages []struct{ Role, Content string }
+}
+
+func (r modelRequest) decode() (decisionInput, error) {
+	var in decisionInput
+	if len(r.Messages) != 2 || r.Messages[0].Role != "system" || r.Messages[1].Role != "user" {
+		return in, fmt.Errorf("expected system and user messages")
+	}
+	prompt, shared, ok := strings.Cut(r.Messages[0].Content, sharedContextMarker)
+	if !ok || !strings.HasPrefix(prompt, systemPrompt()) {
+		return in, fmt.Errorf("missing policy, protocol or shared context")
+	}
+	if err := json.Unmarshal([]byte(shared), &in.sharedContext); err != nil {
+		return in, err
+	}
+	err := json.Unmarshal([]byte(r.Messages[1].Content), &in.dynamicInput)
+	return in, err
+}
+
 func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 	t.Setenv("AI_MIN_HISTORY_SLOTS", "0")
 	t.Setenv("AI_MAX_RUNTIME_SECONDS", "0")
@@ -63,16 +87,16 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 	windows := make(chan int64, 4)
 	var roundCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var request struct{ Messages []struct{ Content string } }
+		var request modelRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
 			t.Error(err)
 		}
-		var input decisionInput
-		if len(request.Messages) != 2 || json.Unmarshal([]byte(request.Messages[1].Content), &input) != nil {
-			t.Error("invalid input")
+		input, err := request.decode()
+		if err != nil {
+			t.Error(err)
 			return
 		}
-		if input.SchemaVersion != "5.0" || input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
+		if input.SchemaVersion != "5.1" || input.RewardView != "all" || input.ActionRules == nil || input.Network == nil {
 			t.Error("independent policy and protocol were not sent to the model")
 		}
 		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.CurEpochBlocks) == 0 {
@@ -141,19 +165,27 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 				t.Setenv("AI_EL_MEV_CAP_MS", "2500")
 			}
 			var calls atomic.Int32
+			requests := make(chan []byte, 1)
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if calls.Add(1) == 1 {
+					requests <- raw
+				}
 				if failure {
 					w.WriteHeader(429)
 					return
 				}
-				var wire struct{ Messages []struct{ Content string } }
-				if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+				var wire modelRequest
+				if err := json.Unmarshal(raw, &wire); err != nil {
 					t.Error(err)
 					return
 				}
-				var in decisionInput
-				if err := json.Unmarshal([]byte(wire.Messages[1].Content), &in); err != nil {
+				in, err := wire.decode()
+				if err != nil {
 					t.Error(err)
 					return
 				}
@@ -208,7 +240,8 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 				t.Fatal(err)
 			}
 			var audit struct {
-				Status types.AIStatus `json:"status"`
+				Status types.AIStatus  `json:"status"`
+				Input  json.RawMessage `json:"input"`
 			}
 			if err := json.Unmarshal(raw, &audit); err != nil {
 				t.Fatal(err)
@@ -228,8 +261,19 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			if failure && record.Usage != nil || !failure && (record.Usage == nil || record.Usage.PromptTokens != 2048 || record.Usage.CachedTokens != 1024) {
 				t.Fatal(record.Usage)
 			}
+			if !bytes.Equal(record.Request, <-requests) {
+				t.Fatal("journal request differs from HTTP body")
+			}
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, audit.Input); err != nil || !bytes.Equal(compact.Bytes(), record.Input) {
+				t.Fatal("audit and journal inputs differ", err)
+			}
 			var sent decisionInput
-			if json.Unmarshal(record.Input, &sent) != nil || sent.RewardView != "self_only" || !strings.Contains(sent.MemoryScope, "91 decisions") || !strings.Contains(string(record.Request), "仅提供自身收益") {
+			if json.Unmarshal(record.Input, &sent) != nil || sent.SchemaVersion != "5.1" || sent.Network == nil ||
+				sent.ActionRules == nil || sent.Available == nil || sent.TargetDuty.Slot != sent.Target {
+				t.Fatal("incomplete merged decision input")
+			}
+			if sent.RewardView != "self_only" || !strings.Contains(sent.MemoryScope, "91 decisions") || !strings.Contains(string(record.Request), "仅提供自身收益") {
 				t.Fatalf("reward view or memory scope missing")
 			}
 			if record.Status.State != want || record.ValidatorIndex != 3 || len(record.Input) == 0 || len(record.Request) == 0 || (!failure && record.Output == "") {

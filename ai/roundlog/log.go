@@ -34,11 +34,12 @@ type Record struct {
 // Append saves one complete round. Each service must own its file. No keys,
 // Authorization headers or provider error bodies are persisted.
 func Append(cfg compatible.Config, system string, input json.RawMessage, output string, strategy types.Strategy, status types.AIStatus, name string, validator int, started time.Time, elapsed int64) error {
-	return AppendWithUsage(cfg, system, input, output, strategy, status, name, validator, started, elapsed, nil)
+	return AppendWithUsage(cfg, system, input, input, output, strategy, status, name, validator, started, elapsed, nil)
 }
 
 // AppendWithUsage records provider usage even if strategy validation failed.
-func AppendWithUsage(cfg compatible.Config, system string, input json.RawMessage, output string, strategy types.Strategy, status types.AIStatus, name string, validator int, started time.Time, elapsed int64, usage *compatible.Usage) error {
+// user is the exact wire message. input is the full structured decision input.
+func AppendWithUsage(cfg compatible.Config, system string, user, input json.RawMessage, output string, strategy types.Strategy, status types.AIStatus, name string, validator int, started time.Time, elapsed int64, usage *compatible.Usage) error {
 	path := os.Getenv("AI_ROUND_LOG_FILE")
 	if path == "" {
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
@@ -47,7 +48,7 @@ func AppendWithUsage(cfg compatible.Config, system string, input json.RawMessage
 			return nil
 		}
 	}
-	request, err := cfg.RequestBody(system, input)
+	request, err := cfg.RequestBody(system, user)
 	if err != nil {
 		return err
 	}

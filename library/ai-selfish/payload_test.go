@@ -5,9 +5,14 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tsinghua-cel/attacker-service/ai/compatible"
+	"github.com/tsinghua-cel/attacker-service/ai/roundlog"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
 
@@ -66,7 +71,7 @@ func payloadFixture(t *testing.T, current int64) (observationInput, []pastDecisi
 	return obs, history
 }
 
-func fixturePayload(t *testing.T, current int64, self int, role string, finalized bool) (string, []byte) {
+func fixturePayload(t *testing.T, current int64, self int, role string, finalized bool) (string, json.RawMessage, json.RawMessage) {
 	obs, history := payloadFixture(t, current)
 	if len(obs.Recent) <= 180000 {
 		t.Fatalf("undersized raw window: %d bytes", len(obs.Recent))
@@ -91,68 +96,100 @@ func fixturePayload(t *testing.T, current int64, self int, role string, finalize
 	in.RequestID = fmt.Sprintf("00000000-0000-4000-8000-%012d", current)
 	in.Timing = map[string]any{"wall_clock_slot": current, "request_at": "2026-12-16T11:00:01Z", "observed_at": "2026-12-16T11:00:00Z", "target_start_at": "2026-12-16T11:00:18Z", "request_deadline": "2026-12-16T11:00:17.75Z", "observation_age_ms": 1000, "provider_timeout_seconds": 15}
 	in.MaxDelay = 12
-	system, user, err := in.messages()
+	system, user, merged, err := in.messages()
 	if err != nil {
 		t.Fatal(err)
 	}
-	return system, user
-}
-
-func checkPrefix(t *testing.T, a, b []byte, systemA, systemB string) {
-	t.Helper()
-	common := 0
-	for common < min(len(a), len(b)) && a[common] == b[common] {
-		common++
-	}
-	t.Logf("user %d / %d bytes, common %d (%.2f%% / %.2f%%), system %d bytes", len(a), len(b), common, 100*float64(common)/float64(len(a)), 100*float64(common)/float64(len(b)), len(systemA))
-	// Only the closing ']' of the shorter current epoch can differ.
-	end := bytes.Index(a, []byte(`],"older_blocks":`))
-	if systemA == "" || systemA != systemB || end < 0 || common != end || common*2 <= max(len(a), len(b)) {
-		t.Fatal("early prefix divergence", end)
-	}
-	if max(len(a), len(b)) >= 13000 {
-		t.Fatal("payload budget exceeded")
-	}
+	return system, user, merged
 }
 
 func TestPayloadSize(t *testing.T) {
 	t.Setenv("AI_ALLOW_MS_DELAY", "false")
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
-	// Epoch 11, three slots of lead. Validator 2 targets 181 and validator 7 targets 184.
-	sa, a := fixturePayload(t, 178, 2, "attester", true)
-	sb, b := fixturePayload(t, 181, 7, "proposer", true)
-	sc, c := fixturePayload(t, 179, 2, "attester", true)
-	t.Run("cross-node", func(t *testing.T) { checkPrefix(t, a, b, sa, sb) })
-	t.Run("same-node", func(t *testing.T) { checkPrefix(t, a, c, sa, sc) })
-	t.Run("unavailable-finalized", func(t *testing.T) {
-		sa, a := fixturePayload(t, 1861, 2, "attester", false)
-		sb, b := fixturePayload(t, 1864, 7, "proposer", false)
-		checkPrefix(t, a, b, sa, sb)
-	})
-	if !bytes.Contains(a, []byte(`"AttestBeforeSign":true`)) || bytes.Contains(a, []byte(`"BlockBeforeSign":true`)) ||
-		!bytes.Contains(b, []byte(`"BlockBeforeSign":true`)) || bytes.Contains(b, []byte(`"AttestBeforeSign":true`)) {
-		t.Fatal("role mask incorrect")
-	}
-	fields := []string{"schema_version", "reward_view", "execution_mode", "memory_scope", "network", "action_rules", "finalized_attestation_rewards", "prev_epoch_earnings", "prev_epoch_blocks", "cur_epoch_blocks", "older_blocks", "epoch_earnings", "local_receipts", "self_validator_index", "strategy_level", "decision_history", "available_actions", "data_quality", "self_duties", "target_duty", "current_slot", "target_slot", "request_id", "timing"}
-	dec := json.NewDecoder(bytes.NewReader(a))
-	dec.Token()
-	for _, field := range fields {
-		key, err := dec.Token()
-		if err != nil || key != field {
-			t.Fatalf("want %s, got %v (%v)", field, key, err)
+	var baseline string
+	for current := int64(176); current < 192; current++ {
+		for _, node := range []struct {
+			self int
+			role string
+		}{{2, "attester"}, {7, "proposer"}} {
+			system, user, merged := fixturePayload(t, current, node.self, node.role, true)
+			if baseline == "" {
+				baseline = system
+			}
+			if system != baseline {
+				t.Fatalf("system changed at slot %d for v%d", current, node.self)
+			}
+			t.Logf("slot %d v%d %s: system %d bytes, user %d bytes", current, node.self, node.role, len(system), len(user))
+			if len(user) >= 7600 {
+				t.Fatal("full reward fixture exceeded its dynamic budget")
+			}
+			attester := bytes.Contains(user, []byte(`"AttestBeforeSign":true`))
+			proposer := bytes.Contains(user, []byte(`"BlockBeforeSign":true`))
+			if attester != (node.role == "attester") || proposer != (node.role == "proposer") {
+				t.Fatal("role mask incorrect")
+			}
+			for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(160), `"recent_slots":`, `"receipt_ms":`, `"receipt_src":`} {
+				if bytes.Contains(merged, []byte(field)) {
+					t.Fatal(field)
+				}
+			}
 		}
-		var value json.RawMessage
-		if err := dec.Decode(&value); err != nil {
+		// Finalization can change independently of the epoch and the validator.
+		system, user, _ := fixturePayload(t, current, 2, "attester", false)
+		if system != baseline || len(user) >= 7000 {
+			t.Fatalf("unavailable finalized rewards at %d: system changed or user too large (%d)", current, len(user))
+		}
+	}
+}
+
+func TestSplitRoundLog(t *testing.T) {
+	t.Setenv("AI_ALLOW_MS_DELAY", "false")
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
+	path := filepath.Join(t.TempDir(), "rounds.jsonl")
+	t.Setenv("AI_ROUND_LOG_FILE", path)
+	system, user, merged := fixturePayload(t, 181, 7, "proposer", true)
+	if err := roundlog.AppendWithUsage(compatible.Config{}, system, user, merged, "", types.Strategy{}, types.AIStatus{}, "ai-selfish", 7, time.Now(), 0, nil); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var record roundlog.Record
+	if err := json.Unmarshal(raw, &record); err != nil {
+		t.Fatal(err)
+	}
+	var wire modelRequest
+	if err := json.Unmarshal(record.Request, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if len(wire.Messages) != 2 || wire.Messages[0].Content != system || wire.Messages[1].Content != string(user) {
+		t.Fatal("incorrect messages in journal")
+	}
+	shared, ok := strings.CutPrefix(system, systemPrompt()+sharedContextMarker)
+	if !ok {
+		t.Fatal("wrong system prompt")
+	}
+	checkFields := func(data []byte, fields string) {
+		t.Helper()
+		var values map[string]json.RawMessage
+		if err := json.Unmarshal(data, &values); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if dec.More() {
-		t.Fatal("unexpected input field")
-	}
-	for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(160), `"recent_slots":`, `"receipt_ms":`, `"receipt_src":`} {
-		if bytes.Contains(a, []byte(field)) {
-			t.Fatal(field)
+		for _, key := range strings.Fields(fields) {
+			if _, ok := values[key]; !ok {
+				t.Fatalf("missing %s", key)
+			}
+			delete(values, key)
 		}
+		if len(values) != 0 {
+			t.Fatalf("unexpected fields: %v", values)
+		}
+	}
+	checkFields([]byte(shared), "schema_version reward_view execution_mode memory_scope network action_rules prev_epoch_earnings prev_epoch_blocks")
+	checkFields(user, "cur_epoch_blocks older_blocks finalized_attestation_rewards epoch_earnings local_receipts self_validator_index strategy_level decision_history available_actions data_quality self_duties target_duty current_slot target_slot request_id timing")
+	if string(record.Input) != shared[:len(shared)-1]+","+string(user[1:]) {
+		t.Fatal("journal input must merge both JSON objects exactly")
 	}
 }
 
@@ -163,7 +200,7 @@ func TestSharedChainAcrossAgents(t *testing.T) {
 		{"all", "0"}, {"self_only", "0"}, {"all", "1000"}, {"self_only", "1000"},
 	} {
 		t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", tc.rate)
-		var prefix []byte
+		var baseline string
 		for v := 2; v < 16; v++ {
 			local := obs
 			local.Recent = bytes.ReplaceAll(raw, []byte("126.728591"), []byte(fmt.Sprint(110+v)))
@@ -173,15 +210,37 @@ func TestSharedChainAcrossAgents(t *testing.T) {
 			}
 			in.MaxDelay = 12
 			in.TargetDuty = obs.Duties.Opportunities[v%2]
-			_, data, err := in.messages()
+			system, user, _, err := in.messages()
 			if err != nil {
 				t.Fatal(err)
 			}
-			shared, _, found := bytes.Cut(data, []byte(`,"older_blocks":`))
-			if !found || (prefix != nil && !bytes.Equal(shared, prefix)) {
+			if baseline != "" && system != baseline {
 				t.Fatal(tc, v)
 			}
-			prefix = shared
+			baseline = system
+			_, shared, ok := strings.Cut(system, sharedContextMarker)
+			wantPrevious := tc.view == "all" && tc.rate == "0"
+			if !ok || strings.Contains(shared, `"prev_epoch_earnings"`) != wantPrevious || bytes.Contains(user, []byte(`"prev_epoch_earnings"`)) {
+				t.Fatal("wrong previous earnings placement", tc, v)
+			}
+			if tc.view == "self_only" {
+				if strings.Contains(shared, `"rows":`) || bytes.Contains(user, []byte(`"finalized_attestation_rewards"`)) {
+					t.Fatal("unexpected reward table", tc, v)
+				}
+				var dynamic dynamicInput
+				if err := json.Unmarshal(user, &dynamic); err != nil {
+					t.Fatal(err)
+				}
+				var final struct{ Rows [][]any }
+				if err := json.Unmarshal(dynamic.SelfFinalized, &final); err != nil {
+					t.Fatal(err)
+				}
+				for _, table := range append(dynamic.EpochEarnings, epochTable{Rows: final.Rows}) {
+					if len(table.Rows) != 1 || table.Rows[0][0] != float64(v) {
+						t.Fatalf("v%d received wrong reward rows: %v", v, table.Rows)
+					}
+				}
+			}
 		}
 	}
 }
@@ -242,7 +301,7 @@ func TestEpochWindowAndLocalReceipts(t *testing.T) {
 				b := slot.Blocks[0]
 				r := in.LocalReceipts.Rows[next-current+31]
 				parent := fmt.Sprint(next - 1)
-				if next == current-31 {
+				if next == current-31 || next == 160 {
 					parent = fixtureRoot(next - 1)[:10]
 				}
 				if slot.Slot != next || b.ID != fmt.Sprint(next) || b.Parent != parent || r[0] != next || r[1] != b.ID || r[2] != 126.7 || r[3] != "g" {
@@ -254,6 +313,35 @@ func TestEpochWindowAndLocalReceipts(t *testing.T) {
 		if bytes.Contains(fixtureJSON(t, in), []byte(`"decision_history"`)) {
 			t.Fatal("empty history")
 		}
+	}
+}
+
+func TestEpochRootReferences(t *testing.T) {
+	old, prev, fork := fixtureRoot(159), fixtureRoot(161), fixtureRoot(-161)
+	// The previous epoch starts with a skipped slot, so its checkpoint
+	// may still point back to a block present in older_blocks.
+	raw := fmt.Sprintf(`[
+		{"slot":159,"blocks":[{"root":%q,"canonical_at_observation":true}]},
+		{"slot":161,"blocks":[{"root":%q,"parent_root":%q,"canonical_at_observation":true,
+			"votes":[{"head_root":%q,"source":{"epoch":9,"root":%q},"target":{"epoch":10,"root":%q}}]},
+			{"root":%q,"canonical_at_observation":false}]},
+		{"slot":176,"blocks":[{"parent_root":%q,
+			"votes":[{"head_root":%q,"source":{"epoch":9,"root":%q},"target":{"epoch":10,"root":%q}}]}]}
+	]`, old, prev, old, old, old, old, fork, prev, fork, old, prev)
+	in, err := compactObservation(observationInput{Network: json.RawMessage(`{"slots_per_epoch":16}`), Recent: json.RawMessage(raw)}, "all", 2, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	short := old[:10]
+	b := in.PrevEpochBlocks[0].Blocks[0]
+	v := b.Votes[0]
+	if b.Parent != short || v[3] != short || v[4] != "9:"+short || v[5] != "10:"+short {
+		t.Fatal("unstable previous-epoch reference", b)
+	}
+	b = in.CurEpochBlocks[0].Blocks[0]
+	v = b.Votes[0]
+	if b.Parent != "161" || v[3] != "161#a" || v[4] != "9:"+short || v[5] != "10:161" {
+		t.Fatal("incorrect current-epoch reference", b)
 	}
 }
 
@@ -271,8 +359,8 @@ func TestPayloadTimingOptions(t *testing.T) {
 			t.Fatal(view)
 		}
 	}
-	_, wire := fixturePayload(t, 181, 7, "proposer", true)
-	if !bytes.Contains(wire, []byte(`"delayWithMilliSecond":{"max":12000`)) || bytes.Contains(wire, []byte(`"prev_epoch_earnings"`)) {
+	system, _, _ := fixturePayload(t, 181, 7, "proposer", true)
+	if !strings.Contains(system, `"delayWithMilliSecond":{"max":12000`) || strings.Contains(system, `"prev_epoch_earnings"`) {
 		t.Fatal("timing rules")
 	}
 }
@@ -359,7 +447,7 @@ func TestForkOrderAndExternalCollisions(t *testing.T) {
 		{Root: strings.ToUpper(b), Parent: x}, {Root: a, Parent: y},
 	}}}
 	labels := blockIDs(slots)
-	if labels.id(a) != "42#a" || labels.id(b) != "42#b" || labels.id(x) != x[:11] || labels.id(y) != y[:11] || forkSuffix(26) != "aa" {
+	if labels.id(a) != "42#a" || labels.id(b) != "42#b" || labels.id(x) != x[:10] || labels.id(y) != y[:10] || forkSuffix(26) != "aa" {
 		t.Fatal(labels)
 	}
 }

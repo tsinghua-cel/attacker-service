@@ -3,7 +3,6 @@ package aiselfish
 import (
 	"encoding/json"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strconv"
@@ -92,43 +91,19 @@ func blockIDs(slots []observedSlot) rootLabels {
 			}
 		}
 	}
-	// Only out-of-window references compete for a short hex prefix.
-	external := map[string]bool{}
-	add := func(root string) {
-		r := strings.ToLower(root)
-		if r != "" && labels[r] == "" {
-			external[r] = true
-		}
-	}
-	for _, s := range slots {
-		for _, b := range s.Blocks {
-			add(b.Parent)
-			for _, v := range b.Votes {
-				add(v.Head)
-				add(v.Source.Root)
-				add(v.Target.Root)
-			}
-		}
-	}
-	roots := slices.Sorted(maps.Keys(external))
-	for i, r := range roots {
-		n := min(10, len(r))
-		for _, other := range roots[max(0, i-1):min(len(roots), i+2)] {
-			if other == r {
-				continue
-			}
-			for n < len(r) && n <= len(other) && r[:n] == other[:n] {
-				n++
-			}
-		}
-		labels[r] = r[:n]
-	}
 	return labels
 }
 
 func (b observedBlock) canonical() bool { return b.Canonical != nil && *b.Canonical }
 
-func (labels rootLabels) id(root string) string { return labels[strings.ToLower(root)] }
+func (labels rootLabels) id(root string) string {
+	root = strings.ToLower(root)
+	if id, ok := labels[root]; ok {
+		return id
+	}
+	// A fixed prefix must not depend on other roots in the current window.
+	return root[:min(10, len(root))]
+}
 
 func (labels rootLabels) checkpoint(c checkpoint) any {
 	if c.Epoch == "" || c.Root == "" {

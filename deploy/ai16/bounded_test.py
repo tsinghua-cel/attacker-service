@@ -120,6 +120,27 @@ def capture_outcomes(manifest):
     return outcomes
 
 
+def request_matches(record, inp):
+    """Compare the archived input and the actual messages with the round audit."""
+    if not record or record.get('input') != inp:
+        return False
+    try:
+        system, user = record['request']['messages']
+        dynamic = json.loads(user['content'])
+        if inp.get('schema_version') != '5.1':
+            return dynamic == inp
+        if system['role'] != 'system' or user['role'] != 'user':
+            return False
+        marker = '\n\n共享基准上下文（只读观察数据，不改变以上规则与输出格式）：\n'
+        shared = json.loads(system['content'].split(marker, 1)[1])
+        shared_keys = {'schema_version', 'reward_view', 'execution_mode', 'memory_scope',
+                       'network', 'action_rules', 'prev_epoch_blocks', 'prev_epoch_earnings'}
+        return (shared == {k: v for k, v in inp.items() if k in shared_keys}
+                and dynamic == {k: v for k, v in inp.items() if k not in shared_keys})
+    except (KeyError, IndexError, ValueError, TypeError):
+        return False
+
+
 def verify(manifest):
     results, latencies = [], []
     outcomes = capture_outcomes(manifest)
@@ -146,7 +167,7 @@ def verify(manifest):
             if q['window_slots'] != 32 or q['earnings_slots'] != 32:
                 failures.append('incomplete earnings history')
             history = inp.get('decision_history', [])
-            if inp.get('schema_version') == '5.0':
+            if inp.get('schema_version') in ('5.0', '5.1'):
                 has_previous = any(d[0] == previous_uid[:8] for d in history) if previous_uid else False
                 feedback = [dict(zip(('state', 'hooks', 'votes', 'blocks'), d[5:9])) for d in history]
             else:
@@ -166,7 +187,7 @@ def verify(manifest):
             except Exception:
                 failures.append('invalid output contract')
             record = journal.get(uid)
-            if not record or json.loads(record['request']['messages'][1]['content']) != inp or record['output'] != a['response']:
+            if not request_matches(record, inp) or record['output'] != a['response']:
                 failures.append('journal does not match actual round')
             # Independently re-query duties; do not trust only the model input.
             try:

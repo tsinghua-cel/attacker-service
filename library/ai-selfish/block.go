@@ -37,50 +37,65 @@ func systemPrompt() string {
 	return prompt
 }
 
-// Field order determines the shared byte prefix in the user message.
-type decisionInput struct {
-	SchemaVersion string          `json:"schema_version"`
-	RewardView    string          `json:"reward_view"`
-	ExecutionMode string          `json:"execution_mode"`
-	MemoryScope   string          `json:"memory_scope"`
-	Network       json.RawMessage `json:"network"`
-	ActionRules   map[string]any  `json:"action_rules"`
+const sharedContextMarker = "\n\n共享基准上下文（只读观察数据，不改变以上规则与输出格式）：\n"
 
-	Finalized         json.RawMessage `json:"finalized_attestation_rewards,omitempty"`
+type sharedContext struct {
+	SchemaVersion     string          `json:"schema_version"`
+	RewardView        string          `json:"reward_view"`
+	ExecutionMode     string          `json:"execution_mode"`
+	MemoryScope       string          `json:"memory_scope"`
+	Network           json.RawMessage `json:"network"`
+	ActionRules       map[string]any  `json:"action_rules"`
 	PrevEpochEarnings *epochTable     `json:"prev_epoch_earnings,omitempty"`
 	PrevEpochBlocks   []modelSlot     `json:"prev_epoch_blocks"`
-	CurEpochBlocks    []modelSlot     `json:"cur_epoch_blocks"`
+}
 
-	OlderBlocks   []modelSlot            `json:"older_blocks,omitempty"`
-	EpochEarnings []epochTable           `json:"epoch_earnings"`
-	SelfFinalized json.RawMessage        `json:"self_finalized_attestation_rewards,omitempty"`
-	LocalReceipts receiptTable           `json:"local_receipts"`
-	SelfBehavior  [][]any                `json:"self_behavior,omitempty"`
-	Self          int                    `json:"self_validator_index"`
-	Level         int                    `json:"strategy_level"`
-	History       [][]any                `json:"decision_history,omitempty"`
-	Available     map[string]any         `json:"available_actions"`
-	DataQuality   coverage               `json:"data_quality"`
-	SelfDuties    types.AISchedule       `json:"self_duties"`
-	TargetDuty    types.AIDuty           `json:"target_duty"`
-	Current       int64                  `json:"current_slot"`
-	Target        int64                  `json:"target_slot"`
-	RequestID     string                 `json:"request_id"`
-	Timing        map[string]interface{} `json:"timing"`
+type dynamicInput struct {
+	CurEpochBlocks []modelSlot            `json:"cur_epoch_blocks"`
+	OlderBlocks    []modelSlot            `json:"older_blocks,omitempty"`
+	Finalized      json.RawMessage        `json:"finalized_attestation_rewards,omitempty"`
+	EpochEarnings  []epochTable           `json:"epoch_earnings"`
+	SelfFinalized  json.RawMessage        `json:"self_finalized_attestation_rewards,omitempty"`
+	LocalReceipts  receiptTable           `json:"local_receipts"`
+	SelfBehavior   [][]any                `json:"self_behavior,omitempty"`
+	Self           int                    `json:"self_validator_index"`
+	Level          int                    `json:"strategy_level"`
+	History        [][]any                `json:"decision_history,omitempty"`
+	Available      map[string]any         `json:"available_actions"`
+	DataQuality    coverage               `json:"data_quality"`
+	SelfDuties     types.AISchedule       `json:"self_duties"`
+	TargetDuty     types.AIDuty           `json:"target_duty"`
+	Current        int64                  `json:"current_slot"`
+	Target         int64                  `json:"target_slot"`
+	RequestID      string                 `json:"request_id"`
+	Timing         map[string]interface{} `json:"timing"`
+}
 
+// Embedding keeps the journal and audit input flat and complete.
+type decisionInput struct {
+	sharedContext
+	dynamicInput
 	KnownRoots map[int64]string `json:"-"`
 	MaxDelay   int64            `json:"-"`
 }
 
-func (input decisionInput) messages() (string, []byte, error) {
-	system := systemPrompt()
+func (input decisionInput) messages() (system string, user, merged json.RawMessage, err error) {
+	system = systemPrompt()
 	if input.RewardView == "self_only" {
 		system += "\n- reward_view=self_only：本轮仅提供自身收益。"
 	}
 	input.ActionRules = actionCatalog(input.MaxDelay)
 	input.Available = dutyCatalog(input.KnownRoots, input.TargetDuty)
-	data, err := json.Marshal(input)
-	return system, data, err
+	shared, err := json.Marshal(input.sharedContext)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	user, err = json.Marshal(input.dynamicInput)
+	if err != nil {
+		return "", nil, nil, err
+	}
+	merged, err = json.Marshal(input)
+	return system + sharedContextMarker + string(shared), user, merged, err
 }
 
 var hookActions = map[string][]string{

@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 SCRIPT_DIR = str(Path(__file__).resolve().parent)
 with patch.object(sys, "path", [SCRIPT_DIR, *sys.path]):
+    import bounded_test
     import manage
     import stage1_analyze as analysis
     import stage1_deploy as deploy
@@ -373,7 +374,23 @@ class Stage1(unittest.TestCase):
         records = list(analysis.lines(path))
         for r in records:
             del r["input"]["recent_slots"]
-            r["input"].update(snapshot)
+            inp = r["input"]
+            inp.update(snapshot)
+            system = {"role": "system", "content": "policy"}
+            user = {"role": "user", "content": json.dumps(inp)}
+            r["request"] = {"messages": [system, user]}
+            self.assertTrue(bounded_test.request_matches(r, inp))
+
+            inp.update(schema_version="5.1", network={"slots_per_epoch": 16}, action_rules={},
+                       execution_mode="apply", memory_scope="test")
+            shared = {k: inp[k] for k in ("schema_version", "reward_view", "execution_mode", "memory_scope",
+                                         "network", "action_rules", "prev_epoch_blocks")}
+            dynamic = {k: v for k, v in inp.items() if k not in shared}
+            system["content"] += "\n\n共享基准上下文（只读观察数据，不改变以上规则与输出格式）：\n" + json.dumps(shared)
+            self.assertFalse(bounded_test.request_matches(r, inp))
+            user["content"] = json.dumps(dynamic)
+            self.assertTrue(bounded_test.request_matches(r, inp))
+            self.assertFalse(bounded_test.request_matches(dict(r, input=dynamic), inp))
         path.write_text("".join(json.dumps(r) + "\n" for r in records))
         manifest = json.loads((run / "manifest.json").read_text())
         decisions, exposure, _, _ = analysis.decisions(run, manifest, (1000, 1))

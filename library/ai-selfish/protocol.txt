@@ -1,5 +1,6 @@
-调用方约定（schema_version=5.0）：
-- recent_slots 拆为 older_blocks（更早）、prev_epoch_blocks（上一 epoch）、cur_epoch_blocks（当前 epoch），合计最近最多 32 个 slot，各段升序。blocks 中 id 为 slot 字符串，竞争块加 #a、#b 等，窗口外引用用唯一哈希前缀。parent 为父块 ID，proposer 为编号，canon 表示观察时位于本地链头祖先链，sync 为签名位置数/总位置数。
+调用方约定（schema_version=5.1）：
+- system 末尾的静态配置与上一 epoch 共享 JSON 是只读观察数据，user 提供当前 epoch 和节点本地等动态字段。
+- recent_slots 拆为 older_blocks（更早）、prev_epoch_blocks（上一 epoch）、cur_epoch_blocks（当前 epoch），合计最近最多 32 个 slot，各段升序。blocks 中 id 为 slot 字符串，竞争块加 #a、#b 等，当前及上一 epoch 引用更早的根、各段引用窗口外的根均用含 0x 的前 10 个字符。parent 为父块 ID，proposer 为编号，canon 表示观察时位于本地链头祖先链，sync 为签名位置数/总位置数。
 - votes 按 network.legend.votes 排列，head 为区块 ID，source/target 为 epoch:ID。同块同票合并去重，[] 表示无票，null 表示未知。
 - local_receipts 按 columns 读 rows，用 slot 和 id 对应区块。ms 相对 slot 开始，g=gossip，b=block_processing，null 未知。data_quality 统计原始覆盖，缺失不等于迟到或未履职。
 - prev_epoch_earnings 单列时为上一 epoch，其余见 epoch_earnings。各 epoch 仅保留窗口内最后一次采样，as_of_slot 为采样链头。rows 列见 network.legend.epoch_earnings，v 为编号，bal 为余额，duty_slot 为投票职责，notes 按编号说明缺失。金额为整数 gwei，也可用十进制字符串表示。

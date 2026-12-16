@@ -63,7 +63,7 @@ func TestOptionalUsage(t *testing.T) {
 	cfg := compatible.Config{PromptCacheKey: "shared"}
 	input := json.RawMessage(`{}`)
 	usage := compatible.Usage{PromptTokens: 3000, CachedTokens: 2048, CompletionTokens: 100, ReasoningTokens: 5, TotalTokens: 3100}
-	if err := AppendWithUsage(cfg, "system", input, "", types.Strategy{}, types.AIStatus{}, "ai-selfish", 1, time.Now(), 10, &usage); err != nil {
+	if err := AppendWithUsage(cfg, "system", input, input, "", types.Strategy{}, types.AIStatus{}, "ai-selfish", 1, time.Now(), 10, &usage); err != nil {
 		t.Fatal(err)
 	}
 	if err := Append(cfg, "system", input, "", types.Strategy{}, types.AIStatus{}, "ai-selfish", 1, time.Now(), 10); err != nil {
