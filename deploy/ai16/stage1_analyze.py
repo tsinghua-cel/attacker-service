@@ -43,16 +43,23 @@ def measurements(slots):
     for entry in slots:
         s = int(entry["slot"])
         for b in entry.get("blocks") or []:
-            ms = (b.get("node_receipt") or {}).get("since_slot_start_ms")
-            if ms is not None and b.get("proposer_index") is not None:
-                blocks[s, int(b["proposer_index"]), b["root"]] = float(ms)
+            ms = b.get("receipt_ms", (b.get("node_receipt") or {}).get("since_slot_start_ms"))
+            proposer = b.get("proposer", b.get("proposer_index"))
+            if ms is not None and proposer is not None:
+                blocks[s, int(proposer), b["root"]] = float(ms)
             for vote in b.get("votes") or []:
-                if vote.get("vote_slot") is None:
+                if isinstance(vote, dict):
+                    slot = vote.get("vote_slot")
+                    members = vote.get("attesting_validator_indices")
+                    identity = [vote.get(k) for k in ("head_root", "source", "target", "committee_index")]
+                else:
+                    slot, committee, members, head, source, target = vote[:6]
+                    identity = [head, source, target, committee]
+                if slot is None:
                     continue
-                slot = int(vote["vote_slot"])
-                identity = [vote.get(k) for k in ("head_root", "source", "target", "committee_index")]
+                slot = int(slot)
                 digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
-                for v in vote.get("attesting_validator_indices") or []:
+                for v in members or []:
                     key = slot, int(v), digest
                     votes[key] = min(s - slot, votes.get(key, s - slot))
     return blocks, votes
@@ -158,10 +165,24 @@ def ids(rows):
     return sorted({r["validator_index"] for r in rows})
 
 
+def usage_totals(items):
+    """Weight the hit rate by prompt tokens across calls, including rejected outputs."""
+    totals = Counter()
+    for item in items:
+        if item:
+            for key in ("prompt_tokens", "cached_tokens", "completion_tokens"):
+                totals[key] += item.get(key, 0)
+    if not totals:
+        return {}
+    prompt = totals["prompt_tokens"]
+    return {"usage": dict(totals, cache_hit_rate=totals["cached_tokens"] / prompt if prompt else None)}
+
+
 def decisions(run, manifest, thresholds):
     start = manifest["start_slot"]
     bg = manifest["background_ids"]
     history, exposure, trajectories = [], {}, []
+    usage = []
     for v in manifest["agent_ids"]:
         records = sorted(lines(run / "rounds" / f"{v}.jsonl"), key=lambda r: r["started_at"])
         seen, first_seen, last_seen = {}, None, None
@@ -172,6 +193,8 @@ def decisions(run, manifest, thresholds):
         responded = set()
         selected = {}
         for rec in records:
+            # A call can cover two duties or be superseded by a retry. Count it once.
+            usage.append(rec.get("usage"))
             inp = rec["input"]
             if inp["self_validator_index"] != v or inp["reward_view"] != manifest["reward_view"]:
                 raise ValueError("validator or reward view mismatch")
@@ -269,7 +292,7 @@ def decisions(run, manifest, thresholds):
                     "outcome": outcome,
                 }
             )
-    return history, exposure, trajectories
+    return history, exposure, trajectories, usage_totals(usage)
 
 
 def result_row(history, role, label, allow_ms=False):
@@ -445,7 +468,7 @@ def analyze(run, thresholds):
     m = json.loads((run / "manifest.json").read_text())
     if "start_slot" not in m:
         raise ValueError(f"{run} has no observation window")
-    history, seen, trajectories = decisions(run, m, thresholds)
+    history, seen, trajectories, usage = decisions(run, m, thresholds)
     chain_path = run / "chain_summary.json"
     chain = json.loads(chain_path.read_text()) if chain_path.exists() else {}
     rows = execution_rows(run, m, history, chain)
@@ -511,6 +534,7 @@ def analyze(run, thresholds):
         )
     return {
         "manifest": m,
+        **usage,
         **({"settlement": income} if mev_enabled else {}),
         "path": str(run),
         "results": results,
@@ -604,6 +628,7 @@ def main():
         "late_block_ms": thresholds[0],
         "late_vote_slots": thresholds[1],
         "runs": runs,
+        **usage_totals(run.get("usage") for run in runs),
         "comparisons": comparisons(runs),
     }
     args.out_dir.mkdir(parents=True, exist_ok=True)

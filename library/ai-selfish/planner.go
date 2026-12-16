@@ -3,6 +3,7 @@ package aiselfish
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -33,17 +34,39 @@ type coverage struct {
 
 // Retain the original complete observation on disk; send only decision-relevant
 // constants and compact per-validator earnings to the model.
-func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage, coverage, error) {
-	var network map[string]interface{}
-	var slots []map[string]interface{}
-	quality := coverage{Warnings: append([]string{}, obs.Warnings...)}
+func compactObservation(obs observationInput, view string, self int, history []pastDecision) (decisionInput, error) {
+	input := decisionInput{SchemaVersion: "4.0", RewardView: view, Self: self, KnownRoots: map[int64]string{}, Finalized: obs.Finalized}
+	var network map[string]any
+	var slots []observedSlot
 	if err := json.Unmarshal(obs.Network, &network); err != nil {
-		return nil, nil, quality, err
+		return input, err
 	}
 	if err := json.Unmarshal(obs.Recent, &slots); err != nil {
-		return nil, nil, quality, err
+		return input, err
 	}
-	mev := newMEVCredits(network)
+	if network == nil || len(slots) == 0 {
+		return input, fmt.Errorf("empty network or slot window")
+	}
+	if obs.Current != nil {
+		input.Current = *obs.Current
+	}
+	if view == "self_only" {
+		final, err := selfFinalized(obs.Finalized, self)
+		if err != nil {
+			return input, err
+		}
+		input.Finalized = final
+	}
+	network["vote_format"] = []string{"vote_slot", "committee_index", "validators", "head", "source", "target", "reason?"}
+	count, _ := network["slots_per_epoch"].(float64)
+	slotsPerEpoch := int64(count)
+	if slotsPerEpoch < 1 {
+		slotsPerEpoch = 16 // Stage 1 default
+	}
+	mev := newMEVCredits(slotsPerEpoch)
+	if mev != nil && network["reward_rules"] == nil {
+		network["reward_rules"] = map[string]any{}
+	}
 	if rules, ok := network["reward_rules"].(map[string]interface{}); ok {
 		if constants, ok := rules["constants"].(map[string]interface{}); ok {
 			filtered := map[string]interface{}{}
@@ -54,89 +77,42 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 			}
 			rules["constants"] = filtered
 		}
-		semantics := "credited proposer/sync are realized epoch-to-date; provisional_attestation_gwei assumes participation freezes now, NOT expected final profit or an incurred penalty; not_due is not a failure; epoch_estimate_gwei resets each epoch; balance is not profit; never sum snapshots"
 		if mev != nil {
 			includeMEVRules(rules)
-			semantics += ". epoch_estimate_gwei includes cl_epoch_estimate_gwei plus credited_el_mev_gwei from canonical blocks with known receipts in this window through this slot of the same epoch"
 		}
-		rules["earnings_semantics"] = semantics
 	}
-	quality.WindowSlots = len(slots)
-	for _, slot := range slots {
-		blocks, _ := slot["blocks"].([]interface{})
-		if len(blocks) > 0 {
+	// Count real samples before selecting the last sample or filtering rows.
+	quality := coverage{WindowSlots: len(slots), Warnings: append([]string{}, obs.Warnings...)}
+	labels := shortRoots(slots)
+	recent := make([]modelSlot, 0, len(slots))
+	for _, s := range slots {
+		if s.Earnings != nil && len(s.Earnings.Validators) > 0 {
+			quality.EarningsSlots++
+		}
+		if len(s.Blocks) > 0 {
 			quality.BlockSlots++
 		}
+		quality.BehaviorEvents += len(s.Events)
+		entry := modelSlot{Slot: s.Slot, Events: s.Events, Blocks: make([]map[string]any, 0, len(s.Blocks))}
 		hasReceipt := false
-		for _, item := range blocks {
-			block, ok := item.(map[string]interface{})
-			if !ok {
-				continue
+		for _, b := range s.Blocks {
+			if b.Canonical != nil && *b.Canonical && s.Slot <= input.Current && b.Root != "" {
+				input.KnownRoots[s.Slot] = b.Root
 			}
-			if mev != nil {
-				mev.creditBlock(slot, block)
-			}
-			if block["node_receipt"] != nil {
-				hasReceipt = true
-			}
-			if sync, ok := block["sync_aggregate"].(map[string]interface{}); ok && sync["available"] == true {
-				signed, _ := sync["signed_positions"].(float64)
-				total, _ := sync["total_positions"].(float64)
-				if signed < total {
-					quality.PartialSyncBlocks++
+			if b.Receipt != nil {
+				if _, ok := b.Receipt.MS.(float64); ok {
+					hasReceipt = true
 				}
-				delete(sync, "note")
 			}
+			if b.Sync.Available && b.Sync.Signed < b.Sync.Total {
+				quality.PartialSyncBlocks++
+			}
+			entry.Blocks = append(entry.Blocks, labels.block(s.Slot, b, mev))
 		}
 		if hasReceipt {
 			quality.ReceiptSlots++
 		}
-		if events, ok := slot["self_behavior"].([]interface{}); ok {
-			quality.BehaviorEvents += len(events)
-		}
-		delete(slot, "observation_status")
-		if sample, ok := slot["earnings"].(map[string]interface{}); ok {
-			validators, ok := sample["validators"].([]interface{})
-			if !ok || len(validators) == 0 {
-				continue
-			}
-			quality.EarningsSlots++
-			compact := []map[string]interface{}{}
-			for _, item := range validators {
-				v, ok := item.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				row := map[string]interface{}{}
-				for _, key := range []string{"validator_index", "epoch", "balance_gwei", "attestation_duty_slot", "attestation_duty_state", "unavailable_reason", "credit_unavailable_reason"} {
-					if value, ok := v[key]; ok {
-						row[key] = value
-					}
-				}
-				row["epoch_estimate_gwei"] = v["estimated_current_epoch_consensus_net_gwei"]
-				if mev != nil {
-					mev.addToEstimate(slot, row)
-				}
-				row["credited_proposer_gwei"], row["credited_sync_gwei"], row["provisional_attestation_gwei"] = nil, nil, nil
-				if credits, ok := v["credited_current_epoch"].(map[string]interface{}); ok {
-					row["credited_proposer_gwei"], row["credited_sync_gwei"] = credits["proposer_gwei"], credits["sync_committee_net_gwei"]
-				}
-				if est, ok := v["attestation_estimate"].(map[string]interface{}); ok {
-					row["provisional_attestation_gwei"] = est["net_gwei"]
-					flags := map[string]interface{}{}
-					if components, ok := est["components"].(map[string]interface{}); ok {
-						for k, c := range components {
-							if component, ok := c.(map[string]interface{}); ok {
-								flags[k] = component["included"]
-							}
-						}
-					}
-					row["participation_flags"] = flags
-				}
-				compact = append(compact, row)
-			}
-			sample["validators"] = compact
-		}
+		recent = append(recent, entry)
 	}
 	if quality.ReceiptSlots < quality.WindowSlots {
 		quality.Warnings = append(quality.Warnings, "receipt history incomplete; unknown is not late or missing")
@@ -147,12 +123,16 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 	if quality.PartialSyncBlocks > 0 {
 		quality.Warnings = append(quality.Warnings, "partial sync participation observed; baseline rewards may include unrelated sync penalties")
 	}
-	n, err := json.Marshal(network)
+	input.DataQuality = quality
+	input.EpochEarnings = epochTables(slots, slotsPerEpoch, mev, view, self)
+	input.History = decisionFeedback(history, slots, self, input.Current)
+	var err error
+	input.Network, err = json.Marshal(network)
 	if err != nil {
-		return nil, nil, quality, err
+		return input, err
 	}
-	r, err := json.Marshal(slots)
-	return n, r, quality, err
+	input.Recent, err = json.Marshal(recent)
+	return input, err
 }
 
 func hasRole(roles []string, role string) bool {
@@ -187,32 +167,8 @@ func selectDuty(schedule types.AISchedule, now, lead int64, attempted map[int64]
 	return first, found
 }
 
-// Rebuild both reward envelopes from known fields. RawMessage decoding keeps
-// the collector's full snapshot immutable, including for offline settlement.
-func restrictRewards(obs *observationInput, self int) error {
-	var slots []map[string]json.RawMessage
-	if err := json.Unmarshal(obs.Recent, &slots); err != nil {
-		return err
-	}
-	for _, slot := range slots {
-		if raw := slot["earnings"]; raw != nil {
-			filtered, err := selfRewards(raw, self, false)
-			if err != nil {
-				return err
-			}
-			slot["earnings"] = filtered
-		}
-	}
-	recent, err := json.Marshal(slots)
-	if err != nil {
-		return err
-	}
-	obs.Recent = recent
-	obs.Finalized, err = selfRewards(obs.Finalized, self, true)
-	return err
-}
-
-func selfRewards(raw json.RawMessage, self int, finalized bool) (json.RawMessage, error) {
+// Whitelist the finalized envelope and row to exclude peer summaries, too.
+func selfFinalized(raw json.RawMessage, self int) (json.RawMessage, error) {
 	if len(raw) == 0 || string(raw) == "null" {
 		return raw, nil
 	}
@@ -221,10 +177,7 @@ func selfRewards(raw json.RawMessage, self int, finalized bool) (json.RawMessage
 		return nil, err
 	}
 	result := map[string]interface{}{}
-	keys := []string{"sampled_at", "head_slot", "head_root"}
-	if finalized {
-		keys = []string{"epoch", "finalized_checkpoint_epoch", "api_finalized", "available", "scope", "unit", "unavailable_reason"}
-	}
+	keys := []string{"epoch", "finalized_checkpoint_epoch", "api_finalized", "available", "scope", "unit", "unavailable_reason"}
 	for _, k := range keys {
 		if v, ok := sample[k]; ok {
 			result[k] = v
@@ -244,19 +197,16 @@ func selfRewards(raw json.RawMessage, self int, finalized bool) (json.RawMessage
 		if idx != id && idx != strconv.Quote(id) {
 			continue
 		}
-		if finalized {
-			clean := map[string]json.RawMessage{}
-			for _, k := range []string{"validator_index", "head", "source", "target", "inactivity", "net_gwei"} {
-				if v, ok := row[k]; ok {
-					clean[k] = v
-				}
+		clean := map[string]json.RawMessage{}
+		for _, k := range []string{"validator_index", "head", "source", "target", "inactivity", "net_gwei"} {
+			if v, ok := row[k]; ok {
+				clean[k] = v
 			}
-			row = clean
 		}
-		selected = append(selected, row)
+		selected = append(selected, clean)
 	}
 	result["validators"] = selected
-	if finalized && len(selected) == 0 {
+	if len(selected) == 0 {
 		result["available"] = false
 	}
 	return json.Marshal(result)
@@ -273,6 +223,7 @@ func dutyCatalog(maxDelay int64, roots map[int64]string, duty types.AIDuty) map[
 	catalog["hooks"] = hooks
 	return catalog
 }
+
 func checkDutyStillKnown(raw json.RawMessage, duty types.AIDuty, now time.Time, seconds int) error {
 	var obs observationInput
 	if json.Unmarshal(raw, &obs) != nil || obs.ObservedAt.IsZero() || now.Sub(obs.ObservedAt) > time.Duration(2*seconds)*time.Second {
@@ -299,25 +250,12 @@ type pastDecision struct {
 	Actions  map[string]string      `json:"actions"`
 	State    string                 `json:"decision_status"`
 	Error    string                 `json:"error,omitempty"`
-	DryRun   bool                   `json:"dry_run"`
+	DryRun   bool                   `json:"dry_run,omitempty"`
 	Feedback map[string]interface{} `json:"feedback"`
 }
 
-func decisionFeedback(history []pastDecision, recent json.RawMessage, self int, current int64) []pastDecision {
+func decisionFeedback(history []pastDecision, slots []observedSlot, self int, current int64) []pastDecision {
 	result := append([]pastDecision{}, history...)
-	var slots []struct {
-		Slot   int64              `json:"slot"`
-		Events []types.AIBehavior `json:"self_behavior"`
-		Blocks []struct {
-			Canonical bool `json:"canonical_at_observation"`
-			Proposer  int  `json:"proposer_index"`
-			Votes     []struct {
-				Slot       int64 `json:"vote_slot"`
-				Validators []int `json:"attesting_validator_indices"`
-			} `json:"votes"`
-		} `json:"blocks"`
-	}
-	json.Unmarshal(recent, &slots)
 	for i := range result {
 		d := &result[i]
 		phase := "observing"
@@ -340,25 +278,20 @@ func decisionFeedback(history []pastDecision, recent json.RawMessage, self int, 
 				}
 			}
 			for _, b := range slot.Blocks {
-				if !b.Canonical {
+				if b.Canonical == nil || !*b.Canonical {
 					continue
 				}
-				if slot.Slot == d.Target && b.Proposer == self {
+				if id, err := b.Proposer.Int64(); err == nil && slot.Slot == d.Target && id == int64(self) {
 					blocks++
 				}
 				for _, v := range b.Votes {
-					if v.Slot == d.Target {
-						for _, validator := range v.Validators {
-							if validator == self {
-								votes++
-								break
-							}
-						}
+					if v.Slot != nil && *v.Slot == d.Target && slices.Contains(v.Validators, self) {
+						votes++
 					}
 				}
 			}
 		}
-		d.Feedback = map[string]interface{}{"state": phase, "observed_hook_returns": events, "canonical_vote_inclusions": votes, "canonical_proposals": blocks, "causal_profit_attribution": "unavailable; observations do not establish strategy-caused profit; zero counts do not prove failure"}
+		d.Feedback = map[string]any{"state": phase, "hooks": events, "votes": votes, "blocks": blocks}
 	}
 	sort.SliceStable(result, func(i, j int) bool { return result[i].Target < result[j].Target })
 	return result

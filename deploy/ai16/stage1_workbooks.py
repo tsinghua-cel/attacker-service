@@ -176,6 +176,20 @@ def full(report, templates, out):
     fill(templates / "第一阶段实验方案.xlsx", out, updates, report["runs"])
 
 
+def usage_line(data):
+    usage = data.get("usage")
+    if not usage:
+        return []
+    rate = usage["cache_hit_rate"]
+    percent = "n.a." if rate is None else f"{rate:.2%}"
+    return [
+        f"模型用量（仅含上报用量的请求） · prompt_tokens {usage['prompt_tokens']} · "
+        f"cached_tokens {usage['cached_tokens']} · completion_tokens {usage['completion_tokens']} · "
+        f"cache_hit_rate {percent}",
+        "",
+    ]
+
+
 def export(report, templates, out):
     full(report, templates, out / "stage1.xlsx")
     text = [
@@ -185,6 +199,8 @@ def export(report, templates, out):
         "简版收益按 14 人平均。完整表按人次平均，缺少结算或执行证据时相应指标留空。",
         "",
     ]
+    if len(report["runs"]) > 1:
+        text.extend(usage_line(report))
     for run in report["runs"]:
         name = run["manifest"]["run_id"]
         brief(run, templates, out / f"{name}-brief.xlsx")
@@ -192,6 +208,7 @@ def export(report, templates, out):
             [
                 f"## {name} · {run['coverage']['label']}",
                 "",
+                *usage_line(run),
                 "|阶段|见晚到|确认调整出块|确认调整投票|人均 Gwei|",
                 "|---|---|---|---|---|",
             ]

@@ -24,6 +24,7 @@ type Config struct {
 	MaxTokens       int
 	TokenLimitField string
 	ReasoningEffort string
+	PromptCacheKey  string
 }
 
 func first(names ...string) string {
@@ -36,7 +37,16 @@ func first(names ...string) string {
 }
 
 func FromEnv() Config {
-	c := Config{BaseURL: first("AI_BASE_URL", "OPENAI_BASE_URL"), APIKey: first("AI_API_KEY", "AI_TOKEN", "OPENAI_API_KEY"), Model: first("AI_MODEL", "LLM_MODEL"), Timeout: 45 * time.Second, MaxTokens: 2048, TokenLimitField: first("AI_TOKEN_LIMIT_FIELD"), ReasoningEffort: first("AI_REASONING_EFFORT")}
+	c := Config{
+		BaseURL:         first("AI_BASE_URL", "OPENAI_BASE_URL"),
+		APIKey:          first("AI_API_KEY", "AI_TOKEN", "OPENAI_API_KEY"),
+		Model:           first("AI_MODEL", "LLM_MODEL"),
+		Timeout:         45 * time.Second,
+		MaxTokens:       2048,
+		TokenLimitField: first("AI_TOKEN_LIMIT_FIELD"),
+		ReasoningEffort: first("AI_REASONING_EFFORT"),
+		PromptCacheKey:  first("AI_PROMPT_CACHE_KEY"),
+	}
 	if n, err := strconv.Atoi(os.Getenv("AI_REQUEST_TIMEOUT_SECONDS")); err == nil && n > 0 && n <= 300 {
 		c.Timeout = time.Duration(n) * time.Second
 	}
@@ -77,12 +87,31 @@ func (c Config) RequestBody(system string, input json.RawMessage) (json.RawMessa
 	if c.ReasoningEffort != "" {
 		payload["reasoning_effort"] = c.ReasoningEffort
 	}
+	if c.PromptCacheKey != "" {
+		payload["prompt_cache_key"] = c.PromptCacheKey
+	}
 	return json.Marshal(payload)
 }
 
+// Usage flattens the optional Chat Completions token details for round logs.
+type Usage struct {
+	PromptTokens     int `json:"prompt_tokens"`
+	CompletionTokens int `json:"completion_tokens"`
+	TotalTokens      int `json:"total_tokens"`
+	CachedTokens     int `json:"cached_tokens"`
+	ReasoningTokens  int `json:"reasoning_tokens"`
+}
+
 func (c Config) Complete(ctx context.Context, system string, input json.RawMessage) (string, error) {
+	content, _, err := c.CompleteWithUsage(ctx, system, input)
+	return content, err
+}
+
+// CompleteWithUsage returns nil usage when the provider omits it. Token
+// counts still matter when the returned completion is empty or truncated.
+func (c Config) CompleteWithUsage(ctx context.Context, system string, input json.RawMessage) (string, *Usage, error) {
 	if err := c.Validate(); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	endpoint := strings.TrimRight(c.BaseURL, "/")
 	if !strings.HasSuffix(endpoint, "/chat/completions") {
@@ -90,11 +119,11 @@ func (c Config) Complete(ctx context.Context, system string, input json.RawMessa
 	}
 	body, err := c.RequestBody(system, input)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", errors.New("cannot construct AI request")
+		return "", nil, errors.New("cannot construct AI request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if c.APIKey != "" {
@@ -104,16 +133,25 @@ func (c Config) Complete(ctx context.Context, system string, input json.RawMessa
 	resp, err := client.Do(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return "", ctx.Err()
+			return "", nil, ctx.Err()
 		}
-		return "", errors.New("AI transport failed or timed out")
+		return "", nil, errors.New("AI transport failed or timed out")
 	}
 	defer resp.Body.Close()
 	// Do not echo provider bodies: they may contain credentials or the full prompt.
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("AI endpoint returned HTTP %d", resp.StatusCode)
+		return "", nil, fmt.Errorf("AI endpoint returned HTTP %d", resp.StatusCode)
 	}
 	var result struct {
+		Usage *struct {
+			Usage
+			PromptDetails struct {
+				Cached int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+			CompletionDetails struct {
+				Reasoning int `json:"reasoning_tokens"`
+			} `json:"completion_tokens_details"`
+		} `json:"usage"`
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
@@ -122,13 +160,19 @@ func (c Config) Complete(ctx context.Context, system string, input json.RawMessa
 		} `json:"choices"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 2<<20)).Decode(&result); err != nil {
-		return "", errors.New("invalid AI response JSON")
+		return "", nil, errors.New("invalid AI response JSON")
+	}
+	var usage *Usage
+	if u := result.Usage; u != nil {
+		usage = &u.Usage
+		usage.CachedTokens = u.PromptDetails.Cached
+		usage.ReasoningTokens = u.CompletionDetails.Reasoning
 	}
 	if len(result.Choices) == 0 || strings.TrimSpace(result.Choices[0].Message.Content) == "" {
-		return "", errors.New("AI response has no message content")
+		return "", usage, errors.New("AI response has no message content")
 	}
 	if result.Choices[0].FinishReason == "length" {
-		return result.Choices[0].Message.Content, errors.New("AI response exceeded token limit")
+		return result.Choices[0].Message.Content, usage, errors.New("AI response exceeded token limit")
 	}
-	return result.Choices[0].Message.Content, nil
+	return result.Choices[0].Message.Content, usage, nil
 }

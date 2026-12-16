@@ -49,7 +49,8 @@ func TestDutySchedulingAndActionScope(t *testing.T) {
 
 func TestCompactInputKeepsMissingValuesAndSeparatesEarnings(t *testing.T) {
 	obs := observationInput{Network: json.RawMessage(`{"reward_rules":{"constants":{"BASE_REWARD_FACTOR":"64","GOSSIP_MAX_SIZE":"100"}}}`), Recent: json.RawMessage(`[{"slot":1,"blocks":[{"node_receipt":null,"sync_aggregate":{"available":true,"signed_positions":1,"total_positions":4}}],"earnings":null,"self_behavior":[]},{"slot":2,"blocks":[{"node_receipt":{"since_slot_start_ms":10}}],"self_behavior":[],"earnings":{"validators":[{"validator_index":3,"epoch":0,"balance_gwei":"32000000000","credited_current_epoch":{"proposer_gwei":"100","sync_committee_net_gwei":"-5"},"attestation_estimate":{"net_gwei":"-20","components":{"source":{"included":false}}},"estimated_current_epoch_consensus_net_gwei":"75","attestation_duty_state":"not_due"}]}}]`)}
-	n, r, q, err := compactObservation(obs)
+	in, err := compactObservation(obs, "all", 3, nil)
+	n, r, q := in.Network, in.Recent, in.DataQuality
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,22 +63,23 @@ func TestCompactInputKeepsMissingValuesAndSeparatesEarnings(t *testing.T) {
 	if len(constants) != 1 {
 		t.Fatal("unrelated constants retained")
 	}
-	var slots []map[string]interface{}
-	json.Unmarshal(r, &slots)
-	if slots[0]["earnings"] != nil {
-		t.Fatal("missing earnings fabricated")
+	if strings.Contains(string(r), `"earnings"`) || !strings.Contains(string(r), `"receipt_ms":null`) || !strings.Contains(string(r), `"sync":"1/4"`) {
+		t.Fatal(string(r))
 	}
-	row := slots[1]["earnings"].(map[string]interface{})["validators"].([]interface{})[0].(map[string]interface{})
-	if row["epoch_estimate_gwei"] != "75" || row["provisional_attestation_gwei"] != "-20" || row["attestation_duty_state"] != "not_due" {
-		t.Fatalf("misrepresented earnings %+v", row)
+	if len(in.EpochEarnings) != 1 || string(fixtureJSON(t, in.EpochEarnings[0].Rows)) != `[[3,"32000000000",null,"nd",null,"100","-5","-20","75"]]` {
+		t.Fatal(string(fixtureJSON(t, in.EpochEarnings)))
 	}
 }
 
 func TestFeedbackDoesNotAttributeDryRunOrInferFailure(t *testing.T) {
 	history := []pastDecision{{UID: "a", Target: 20, State: "validated", DryRun: true}, {UID: "b", Target: 24, State: "applied"}}
 	raw := json.RawMessage(`[{"slot":21,"self_behavior":[],"blocks":[{"canonical_at_observation":true,"proposer_index":2,"votes":[{"vote_slot":20,"attesting_validator_indices":[3]}]}]}]`)
-	feedback := decisionFeedback(history, raw, 3, 21)
-	if feedback[0].Feedback["state"] != "not_executed_dry_run" || feedback[0].Feedback["canonical_vote_inclusions"] != 1 {
+	var slots []observedSlot
+	if err := json.Unmarshal(raw, &slots); err != nil {
+		t.Fatal(err)
+	}
+	feedback := decisionFeedback(history, slots, 3, 21)
+	if feedback[0].Feedback["state"] != "not_executed_dry_run" || feedback[0].Feedback["votes"] != 1 {
 		t.Fatal("dry-run conflated with execution")
 	}
 	if feedback[1].Feedback["state"] != "target_not_reached" {
@@ -139,12 +141,10 @@ func TestSelfRewards(t *testing.T) {
 	raw := json.RawMessage(`[{"earnings":{"peer_mean":"secret","validators":[{"validator_index":0,"balance_gwei":"12","rank":"secret"},{"validator_index":1,"balance_gwei":"secret"}]}},{"earnings":{"summary":"secret","validators":[]}},{"earnings":null}]`)
 	final := json.RawMessage(`{"available":true,"total":"secret","validators":[{"validator_index":"0","net_gwei":"15","rank":"secret"},{"validator_index":"1","net_gwei":"secret"}]}`)
 	obs := observationInput{Network: json.RawMessage(`{}`), Recent: raw, Finalized: final}
-	if err := restrictRewards(&obs, 0); err != nil {
-		t.Fatal(err)
-	}
-	_, r, q, err := compactObservation(obs)
-	if err != nil || q.EarningsSlots != 1 || strings.Contains(string(r)+string(obs.Finalized), "secret") || !strings.Contains(string(r), `"balance_gwei":"12"`) || !strings.Contains(string(obs.Finalized), `"net_gwei":"15"`) {
-		t.Fatalf("bad projection: %s %s %v", r, obs.Finalized, err)
+	in, err := compactObservation(obs, "self_only", 0, nil)
+	data := string(fixtureJSON(t, in))
+	if err != nil || in.DataQuality.EarningsSlots != 1 || strings.Contains(data, "secret") || !strings.Contains(data, `"rows":[[0,"12"`) || !strings.Contains(data, `"net_gwei":"15"`) {
+		t.Fatal(data, err)
 	}
 	if !strings.Contains(string(raw), "secret") || !strings.Contains(string(final), "secret") {
 		t.Fatal("mutated original")
@@ -169,7 +169,7 @@ func TestMEVObservation(t *testing.T) {
         {"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":123.49}}],
         "earnings":{"validators":[{"validator_index":3,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"-10","credited_current_epoch":{"proposer_gwei":"9"}},{"validator_index":4,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"7"}]}},
     {"slot":15,"blocks":[{"canonical_at_observation":true,"proposer_index":"4","node_receipt":{"since_slot_start_ms":9000}}],
-        "earnings":{"validators":[{"validator_index":3,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"8"},{"validator_index":4,"epoch":0,"estimated_current_epoch_consensus_net_gwei":null}]}},
+        "earnings":{"validators":[{"validator_index":3,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"8","credited_current_epoch":{"proposer_gwei":"9"}},{"validator_index":4,"epoch":0,"estimated_current_epoch_consensus_net_gwei":null}]}},
     {"slot":16,"blocks":[
         {"canonical_at_observation":true,"proposer_index":3,"node_receipt":null},
         {"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":-0.1}},
@@ -181,18 +181,20 @@ func TestMEVObservation(t *testing.T) {
 	obs := observationInput{Network: json.RawMessage(network), Recent: json.RawMessage(recent)}
 	for _, rate := range []string{"", "0", "-5", "bad"} {
 		t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", rate)
-		n, r, _, err := compactObservation(obs)
-		if err != nil || strings.Contains(string(n)+string(r), "el_mev") || !strings.Contains(string(r), `"epoch_estimate_gwei":"-10"`) {
+		in, err := compactObservation(obs, "all", 3, nil)
+		n, r := in.Network, in.Recent
+		if err != nil || strings.Contains(string(fixtureJSON(t, in)), "el_mev") || !strings.Contains(string(fixtureJSON(t, in.EpochEarnings)), `"8"]`) {
 			t.Fatal(rate, string(n), string(r), err)
 		}
 	}
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
 	t.Setenv("AI_EL_MEV_CAP_MS", "")
-	n, r, _, err := compactObservation(obs)
+	in, err := compactObservation(obs, "all", 3, nil)
+	n, r := in.Network, in.Recent
 	if err != nil || string(obs.Recent) != recent || string(obs.Network) != network {
 		t.Fatal("changed source", err)
 	}
-	for _, want := range []string{`"excludes":["costs"]`, `"excluded_or_unavailable":["other"]`, `"el_mev_semantics"`, "no fixed formula is assumed", "credited_el_mev_gwei"} {
+	for _, want := range []string{`"excludes":["costs"]`, `"excluded_or_unavailable":["other"]`, `"el_mev_semantics"`, "no fixed formula is assumed", "el_mev_gwei"} {
 		if !strings.Contains(string(n), want) {
 			t.Fatal(string(n))
 		}
@@ -203,8 +205,7 @@ func TestMEVObservation(t *testing.T) {
 		}
 	}
 	var slots []struct {
-		Blocks   []map[string]interface{}
-		Earnings struct{ Validators []map[string]interface{} }
+		Blocks []map[string]interface{}
 	}
 	if err := json.Unmarshal(r, &slots); err != nil {
 		t.Fatal(err)
@@ -216,27 +217,20 @@ func TestMEVObservation(t *testing.T) {
 			}
 		}
 	}
-	for _, tc := range []struct {
-		i, j      int
-		credit    string
-		cl, total interface{}
-	}{
-		{1, 0, "125000", "-10", "124990"}, {1, 1, "0", "7", "7"}, {2, 0, "125000", "8", "125008"}, {2, 1, "2500000", nil, nil}, {3, 0, "0", "-1", "-1"},
+	if len(in.EpochEarnings) != 2 || in.EpochEarnings[0].AsOf != 15 || in.EpochEarnings[1].AsOf != 16 {
+		t.Fatal(in.EpochEarnings)
+	}
+	for i, want := range []string{
+		`[[3,null,null,"unk",null,"9",null,null,"125000","125008"],[4,null,null,"unk",null,null,null,null,"2500000",null]]`,
+		`[[3,null,null,"unk",null,null,null,null,"0","-1"]]`,
 	} {
-		row := slots[tc.i].Earnings.Validators[tc.j]
-		if row["credited_el_mev_gwei"] != tc.credit || row["epoch_estimate_gwei"] != tc.total || row["cl_epoch_estimate_gwei"] != tc.cl {
-			t.Fatal(row)
+		if got := string(fixtureJSON(t, in.EpochEarnings[i].Rows)); got != want {
+			t.Fatal(got)
 		}
 	}
-	if slots[1].Earnings.Validators[0]["credited_proposer_gwei"] != "9" {
-		t.Fatal("CL credits changed")
-	}
-	if err := restrictRewards(&obs, 3); err != nil {
-		t.Fatal(err)
-	}
-	_, self, _, err := compactObservation(obs)
-	if err != nil || strings.Contains(string(self), `"validator_index":4`) || !strings.Contains(string(self), `"credited_el_mev_gwei":"125000"`) {
-		t.Fatal(string(self), err)
+	self, err := compactObservation(obs, "self_only", 3, nil)
+	if err != nil || len(self.EpochEarnings[0].Rows) != 1 || self.EpochEarnings[0].Rows[0][8] != "125000" {
+		t.Fatal(self.EpochEarnings, err)
 	}
 }
 
@@ -244,11 +238,33 @@ func TestMEVCap(t *testing.T) {
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1")
 	for value, want := range map[string]string{"99": "2500", "100": "100", "60000": "60000", "60001": "2500", "bad": "2500"} {
 		t.Setenv("AI_EL_MEV_CAP_MS", value)
-		m := newMEVCredits(map[string]interface{}{})
-		block := map[string]interface{}{"canonical_at_observation": true, "node_receipt": map[string]interface{}{"since_slot_start_ms": 70000.0}}
-		m.creditBlock(nil, block)
-		if block["el_mev_gwei"] != want {
-			t.Fatal(value, block)
+		m := newMEVCredits(16)
+		var block observedBlock
+		if err := json.Unmarshal([]byte(`{"canonical_at_observation":true,"node_receipt":{"since_slot_start_ms":70000}}`), &block); err != nil {
+			t.Fatal(err)
 		}
+		if got := m.creditBlock(0, block); got != want {
+			t.Fatal(value, got)
+		}
+	}
+}
+
+func TestMEVFullWindowAndLargeCredit(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "9223372036854775807")
+	t.Setenv("AI_EL_MEV_CAP_MS", "2500")
+	obs := observationInput{
+		Network: json.RawMessage(`{"slots_per_epoch":16}`),
+		Recent: json.RawMessage(`[
+ {"slot":14,"earnings":{"validators":[{"validator_index":2,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"-1"}]}},
+ {"slot":15,"blocks":[{"proposer_index":2,"canonical_at_observation":true,"node_receipt":{"since_slot_start_ms":2.49}}]},
+ {"slot":16,"blocks":[{"proposer_index":2,"canonical_at_observation":true,"node_receipt":{"since_slot_start_ms":100}}]}
+ ]`),
+	}
+	in, err := compactObservation(obs, "all", 2, nil)
+	if err != nil || len(in.EpochEarnings) != 1 || in.EpochEarnings[0].AsOf != 14 {
+		t.Fatal(err, in.EpochEarnings)
+	}
+	if got := string(fixtureJSON(t, in.EpochEarnings[0].Rows)); got != `[[2,null,null,"unk",null,null,null,null,"18446744073709551614","18446744073709551613"]]` {
+		t.Fatal(got)
 	}
 }

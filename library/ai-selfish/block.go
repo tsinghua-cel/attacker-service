@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -31,32 +32,38 @@ func systemPrompt() string {
 		prompt += "\n- 本轮 available_actions 已启用 delayWithMilliSecond:N，可在列出的 Hook 相对等待 N 毫秒，覆盖默认动作说明。"
 	}
 	if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
-		prompt += "\n- 本轮 epoch_estimate_gwei 在共识层估计之上还包含 credited_el_mev_gwei，仅 canonical 区块计入执行层收益。"
+		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 el_mev_gwei 之和）。"
 	}
 	return prompt
 }
 
+// Field order determines the shared byte prefix in the user message.
 type decisionInput struct {
-	RewardView    string                 `json:"reward_view"`
 	SchemaVersion string                 `json:"schema_version"`
-	Timing        map[string]interface{} `json:"timing"`
-	DataQuality   coverage               `json:"data_quality"`
-	SelfDuties    types.AISchedule       `json:"self_duties"`
-	TargetDuty    types.AIDuty           `json:"target_duty"`
+	RewardView    string                 `json:"reward_view"`
 	ExecutionMode string                 `json:"execution_mode"`
-	History       []pastDecision         `json:"decision_history"`
 	MemoryScope   string                 `json:"memory_scope"`
-	Finalized     json.RawMessage        `json:"finalized_attestation_rewards"`
-	RequestID     string                 `json:"request_id"`
-	Self          int                    `json:"self_validator_index"`
-	Current       int64                  `json:"current_slot"`
-	Target        int64                  `json:"target_slot"`
-	Level         int                    `json:"strategy_level"`
 	Network       json.RawMessage        `json:"network"`
-	Recent        json.RawMessage        `json:"recent_slots"`
 	Available     map[string]interface{} `json:"available_actions"`
-	KnownRoots    map[int64]string       `json:"-"`
-	MaxDelay      int64                  `json:"-"`
+	Self          int                    `json:"self_validator_index"`
+	Level         int                    `json:"strategy_level"`
+
+	Finalized     json.RawMessage `json:"finalized_attestation_rewards"`
+	EpochEarnings []epochTable    `json:"epoch_earnings"`
+
+	Recent  json.RawMessage `json:"recent_slots"`
+	History []pastDecision  `json:"decision_history"`
+
+	DataQuality coverage               `json:"data_quality"`
+	SelfDuties  types.AISchedule       `json:"self_duties"`
+	TargetDuty  types.AIDuty           `json:"target_duty"`
+	Current     int64                  `json:"current_slot"`
+	Target      int64                  `json:"target_slot"`
+	RequestID   string                 `json:"request_id"`
+	Timing      map[string]interface{} `json:"timing"`
+
+	KnownRoots map[int64]string `json:"-"`
+	MaxDelay   int64            `json:"-"`
 }
 
 var hookActions = map[string][]string{
@@ -85,11 +92,15 @@ func allowedHooks(ms bool) map[string][]string {
 }
 
 func actionCatalog(maxDelay int64, roots map[int64]string) map[string]interface{} {
+	slots := slices.Sorted(maps.Keys(roots))
+	if slots == nil {
+		slots = []int64{}
+	}
 	ms := allowMSDelay()
 	catalog := map[string]interface{}{
 		"hooks":               allowedHooks(ms),
 		"delayWithSecond":     map[string]interface{}{"parameter": "N: integer seconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay},
-		"root_selectors":      map[string]interface{}{"parameter": "S: observed canonical absolute block slot from this map; executor resolves by slot again, never an arbitrary root", "observed_slots": roots, "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
+		"root_selectors":      map[string]interface{}{"parameter": "S: observed canonical absolute block slot from observed_slots; executor resolves by slot again, never an arbitrary root", "observed_slots": slots, "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
 		"unsupported_actions": []string{"rePackAttestation"},
 	}
 	if ms {

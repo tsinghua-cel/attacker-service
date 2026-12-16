@@ -289,6 +289,60 @@ class Stage1(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     runner.main()
 
+    def test_prompt_cache_key(self):
+        for scenario, view in (("B2", "all"), ("H2", "self_only")):
+            args = settings(scenario)
+            args.el_mev_rate, args.allow_ms_delay = 1000, True
+            keys = {runner.overrides(args, v, 160)["AI_PROMPT_CACHE_KEY"] for v in range(2, 16)}
+            self.assertEqual(keys, {f"ai-selfish-v4-{view}-mev1000-ms1"})
+            self.assertNotIn("AI_PROMPT_CACHE_KEY", runner.overrides(args, 0, 160))
+        for override in ("experiment", ""):
+            argv = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1",
+                    "--run-id", "R1-C", "--prompt-cache-key", override]
+            with (patch.object(sys, "argv", argv), patch.object(manage, "configure"),
+                  patch.object(runner, "execute") as execute):
+                runner.main()
+                plan = execute.call_args.args[0]
+            self.assertEqual(runner.overrides(plan, 3, 160)["AI_PROMPT_CACHE_KEY"], override)
+
+    def test_v3_v4_usage_and_measurements(self):
+        old = fixture(self.root, "C")
+        new = fixture(self.root)
+        vote = [256, 0, [0, 1], "0x12345678", "14:0xabcdef00", "16:0x12345678"]
+        blocks = [
+            {"slot": slot, "blocks": [{"root": str(slot), "proposer": 0, "receipt_ms": ms,
+                                       "votes": [vote, [256, 0, None, None, None, None, "unknown"]]}]}
+            for slot, ms in ((258, 1800.1), (259, None))
+        ]
+        for slots in (blocks, [entry(258, ms=1800.1, vote=256), entry(259, ms=None, vote=256)]):
+            arrivals, votes = analysis.measurements(slots)
+            self.assertEqual(arrivals, {(258, 0, "258"): 1800.1})
+            self.assertEqual(sorted(votes.values()), [2, 2])
+        path = new / "rounds/2.jsonl"
+        records = list(analysis.lines(path))
+        for r in records:
+            r["input"].update(schema_version="4.0", recent_slots=blocks)
+        records[1]["input"]["target_duty"]["roles"].append("attester")
+        records[1]["usage"] = dict(prompt_tokens=3000, cached_tokens=2000, completion_tokens=80)
+        records[3]["usage"] = dict(prompt_tokens=1000, cached_tokens=0, completion_tokens=20)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        out = self.root / "out"
+        argv = ["stage1_analyze.py", "analyze", str(old), str(new), "--late-block-ms", "1000",
+                "--late-vote-slots", "1", "--out-dir", str(out)]
+        # Exercise both report formats even without the Excel templates.
+        with (patch.object(sys, "argv", argv), patch("stage1_workbooks.full"), patch("stage1_workbooks.brief")):
+            analysis.main()
+        report = json.loads((out / "summary.json").read_text())
+        expected = dict(prompt_tokens=4000, cached_tokens=2000, completion_tokens=100, cache_hit_rate=0.5)
+        self.assertNotIn("usage", report["runs"][0])
+        self.assertEqual(report["usage"], expected)
+        self.assertEqual(report["runs"][1]["usage"], expected)
+        self.assertEqual(len(report["runs"][1]["decisions"][1]["late_event_ids"]), 3)
+        summary = (out / "summary.md").read_text()
+        for value in ("prompt_tokens 4000", "cached_tokens 2000", "completion_tokens 100", "cache_hit_rate 50.00%"):
+            self.assertIn(value, summary)
+        self.assertIsNone(analysis.usage_totals([{"prompt_tokens": 0}])["usage"]["cache_hit_rate"])
+
     def timing_fixture(self):
         run = fixture(self.root)
         manifest = json.loads((run / "manifest.json").read_text())

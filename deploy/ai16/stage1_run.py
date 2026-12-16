@@ -233,9 +233,15 @@ def overrides(args, validator, start):
     if validator in args.bg:
         env.update(AI_MODEL="", LLM_MODEL="")
     else:
+        ms = getattr(args, "allow_ms_delay", False)
+        rate = getattr(args, "el_mev_rate", 0)
+        key = getattr(args, "prompt_cache_key", None)
+        if key is None:
+            key = f"ai-selfish-v4-{env['AI_REWARD_VIEW']}-mev{rate}-ms{int(ms)}"
         env.update(
-            AI_ALLOW_MS_DELAY=str(getattr(args, "allow_ms_delay", False)).lower(),
-            AI_EL_MEV_RATE_GWEI_PER_MS=getattr(args, "el_mev_rate", 0),
+            AI_PROMPT_CACHE_KEY=key,
+            AI_ALLOW_MS_DELAY=str(ms).lower(),
+            AI_EL_MEV_RATE_GWEI_PER_MS=rate,
             AI_EL_MEV_CAP_MS=getattr(args, "el_mev_cap_ms", 2500),
         )
     return env
@@ -373,13 +379,15 @@ def execute(args):
                 raise ValueError("beacon heads differ from chain clock by more than three slots")
             start = ((max(0, now) + 32 + 15) // 16) * 16
             end = start + 255 + 16 * args.post_settle_epochs
+            agent_env = overrides(args, agents[0], start)
             manifest.update(
                 genesis=genesis,
                 start_slot=start,
                 end_slot=start + 255,
                 capture_end_slot=end,
                 start_epoch=start // 16,
-                reward_view=overrides(args, agents[0], start)["AI_REWARD_VIEW"],
+                reward_view=agent_env["AI_REWARD_VIEW"],
+                prompt_cache_key=agent_env["AI_PROMPT_CACHE_KEY"],
                 prysm_version=beacon("node/version")["data"],
                 binary_sha256=hashlib.sha256((args.root / "bin/attacker").read_bytes()).hexdigest(),
             )
@@ -513,6 +521,7 @@ def main():
     parser.add_argument("--bg", default="0,1")
     parser.add_argument("--block-delay-ms", type=int, default=1500)
     parser.add_argument("--vote-delay-ms", type=int, default=6500)
+    parser.add_argument("--prompt-cache-key", help="shared agent cache key (default by view, MEV rate and delay mode; empty disables)")
     parser.add_argument("--allow-ms-delay", action="store_true", help="enable millisecond waits for agents")
     parser.add_argument("--el-mev-rate", type=int, default=0, help="simulated proposer Gwei/ms (0 disables)")
     parser.add_argument("--el-mev-cap-ms", type=int, default=2500, help="receipt offset cap (100..60000 ms)")

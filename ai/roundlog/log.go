@@ -16,23 +16,29 @@ import (
 var appendMu sync.Mutex
 
 type Record struct {
-	SchemaVersion  int             `json:"schema_version"`
-	AgentID        string          `json:"agent_id"`
-	ValidatorIndex int             `json:"validator_index"`
-	StrategyName   string          `json:"strategy_name"`
-	StartedAt      time.Time       `json:"started_at"`
-	FinishedAt     time.Time       `json:"finished_at"`
-	ElapsedMS      int64           `json:"elapsed_ms"`
-	Request        json.RawMessage `json:"request"`
-	Input          json.RawMessage `json:"input"`
-	Output         string          `json:"output"`
-	Strategy       types.Strategy  `json:"strategy"`
-	Status         types.AIStatus  `json:"status"`
+	SchemaVersion  int               `json:"schema_version"`
+	AgentID        string            `json:"agent_id"`
+	ValidatorIndex int               `json:"validator_index"`
+	StrategyName   string            `json:"strategy_name"`
+	StartedAt      time.Time         `json:"started_at"`
+	FinishedAt     time.Time         `json:"finished_at"`
+	ElapsedMS      int64             `json:"elapsed_ms"`
+	Request        json.RawMessage   `json:"request"`
+	Input          json.RawMessage   `json:"input"`
+	Output         string            `json:"output"`
+	Strategy       types.Strategy    `json:"strategy"`
+	Status         types.AIStatus    `json:"status"`
+	Usage          *compatible.Usage `json:"usage,omitempty"`
 }
 
 // Append saves one complete round. Each service must own its file. No keys,
 // Authorization headers or provider error bodies are persisted.
 func Append(cfg compatible.Config, system string, input json.RawMessage, output string, strategy types.Strategy, status types.AIStatus, name string, validator int, started time.Time, elapsed int64) error {
+	return AppendWithUsage(cfg, system, input, output, strategy, status, name, validator, started, elapsed, nil)
+}
+
+// AppendWithUsage records provider usage even if strategy validation failed.
+func AppendWithUsage(cfg compatible.Config, system string, input json.RawMessage, output string, strategy types.Strategy, status types.AIStatus, name string, validator int, started time.Time, elapsed int64, usage *compatible.Usage) error {
 	path := os.Getenv("AI_ROUND_LOG_FILE")
 	if path == "" {
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
@@ -49,7 +55,11 @@ func Append(cfg compatible.Config, system string, input json.RawMessage, output 
 	if agent == "" {
 		agent = fmt.Sprintf("validator-%d", validator)
 	}
-	record := Record{SchemaVersion: 1, AgentID: agent, ValidatorIndex: validator, StrategyName: name, StartedAt: started.UTC(), FinishedAt: time.Now().UTC(), ElapsedMS: elapsed, Request: request, Input: input, Output: output, Strategy: strategy, Status: status}
+	record := Record{
+		SchemaVersion: 1, AgentID: agent, ValidatorIndex: validator, StrategyName: name,
+		StartedAt: started.UTC(), FinishedAt: time.Now().UTC(), ElapsedMS: elapsed,
+		Request: request, Input: input, Output: output, Strategy: strategy, Status: status, Usage: usage,
+	}
 	return appendRecord(path, record)
 }
 

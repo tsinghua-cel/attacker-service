@@ -170,19 +170,13 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if attempted == round {
 			continue
 		}
-		if view == "self_only" {
-			if err := restrictRewards(&obs, p.MinValidatorIndex); err != nil {
-				status.State = "waiting_for_observation"
-				telemetry.SetAIStatus(status)
-				continue
-			}
-		}
-		compactNetwork, compactRecent, quality, compactErr := compactObservation(obs)
+		input, compactErr := compactObservation(obs, view, p.MinValidatorIndex, history)
 		if compactErr != nil {
 			status.State = "waiting_for_observation"
 			telemetry.SetAIStatus(status)
 			continue
 		}
+		quality := input.DataQuality
 		if quality.WindowSlots < minHistory || quality.EarningsSlots < minHistory {
 			status.State = "waiting_for_history"
 			status.Error = fmt.Sprintf("earnings samples %d/%d", quality.EarningsSlots, minHistory)
@@ -201,39 +195,19 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if n, e := strconv.Atoi(os.Getenv("AI_STRATEGY_LEVEL")); e == nil && n >= 0 && n <= 100 {
 			level = n
 		}
-		roots := map[int64]string{}
-		var recent []struct {
-			Slot   int64 `json:"slot"`
-			Blocks []struct {
-				Root      string `json:"root"`
-				Canonical bool   `json:"canonical_at_observation"`
-			} `json:"blocks"`
-		}
-		if json.Unmarshal(obs.Recent, &recent) != nil || len(recent) == 0 {
-			continue
-		}
-		for _, entry := range recent {
-			for _, block := range entry.Blocks {
-				if block.Canonical && entry.Slot <= *obs.Current {
-					roots[entry.Slot] = block.Root
-				}
-			}
-		}
-		input := decisionInput{RequestID: uuid.NewString(), Self: p.MinValidatorIndex, Current: *obs.Current, Target: start, Level: level, Network: compactNetwork, Recent: compactRecent, KnownRoots: roots, MaxDelay: 2 * seconds}
-		input.SchemaVersion = "3.0"
+		input.RequestID = uuid.NewString()
+		input.Target = start
+		input.Level = level
+		input.MaxDelay = 2 * seconds
 		input.TargetDuty = duty
 		input.SelfDuties = obs.Duties
-		input.DataQuality = quality
 		input.ExecutionMode = "apply"
 		if dryRun {
 			input.ExecutionMode = "dry_run"
 		}
-		input.History = decisionFeedback(history, obs.Recent, p.MinValidatorIndex, *obs.Current)
-		input.RewardView = view
 		input.MemoryScope = fmt.Sprintf("current service process; last %d decisions; chain observations are not causal profit attribution", limit)
-		input.Finalized = obs.Finalized
 		input.Timing = map[string]interface{}{"observed_at": obs.ObservedAt, "request_at": time.Now().UTC(), "wall_clock_slot": now, "observation_age_ms": time.Since(obs.ObservedAt).Milliseconds(), "target_start_at": time.Unix(chain.GenesisTime+start*seconds, 0).UTC(), "request_deadline": deadline, "provider_timeout_seconds": cfg.Timeout.Seconds()}
-		input.Available = dutyCatalog(input.MaxDelay, roots, duty)
+		input.Available = dutyCatalog(input.MaxDelay, input.KnownRoots, duty)
 		data, err := json.Marshal(input)
 		if err != nil {
 			status.State = "error"
@@ -253,7 +227,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		if view == "self_only" {
 			system += "\n- reward_view=self_only：本轮仅提供自身收益。"
 		}
-		content, err := cfg.Complete(callCtx, system, data)
+		content, usage, err := cfg.CompleteWithUsage(callCtx, system, data)
 		elapsed := time.Since(callStarted).Milliseconds()
 		cancel()
 		var strategy types.Strategy
@@ -296,11 +270,14 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		completedRounds++
 		status.CompletedRounds = completedRounds
 		telemetry.SetAIStatus(status)
-		if err := roundlog.Append(cfg, system, data, content, strategy, status, "ai-selfish", p.MinValidatorIndex, callStarted, elapsed); err != nil {
+		if err := roundlog.AppendWithUsage(cfg, system, data, content, strategy, status, "ai-selfish", p.MinValidatorIndex, callStarted, elapsed, usage); err != nil {
 			log.WithError(err).Error("could not append AI round log")
 		}
 		if dir := os.Getenv("AI_DATA_DIR"); dir != "" {
 			audit := map[string]interface{}{"input": json.RawMessage(data), "response": content, "strategy": strategy, "status": status, "elapsed_ms": elapsed, "request_config": map[string]interface{}{"model": cfg.Model, "token_limit_field": cfg.TokenLimitField, "max_tokens": cfg.MaxTokens, "reasoning_effort": cfg.ReasoningEffort}}
+			if usage != nil {
+				audit["usage"] = usage
+			}
 			encoded, _ := json.MarshalIndent(audit, "", "  ")
 			// Fixed-size round ring bounds disk growth; latest observation is stored separately.
 			path := filepath.Join(dir, fmt.Sprintf("ai-selfish-round-%03d.json", round%256))

@@ -72,7 +72,7 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 			t.Error("invalid input")
 			return
 		}
-		if input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
+		if input.SchemaVersion != "4.0" || input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
 			t.Error("independent policy and protocol were not sent to the model")
 		}
 		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.Recent) == 0 {
@@ -87,7 +87,7 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 		windows <- input.Target
 		response := map[string]interface{}{"uid": input.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(input.Target, 10), Level: input.Level, Actions: map[string]string{}}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: input.Self, AttackerStartSlot: int(input.Target), AttackerEndSlot: int(input.Target)}}}
 		content, _ := json.Marshal(response)
-		json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
+		json.NewEncoder(w).Encode(map[string]interface{}{"usage": map[string]any{"prompt_tokens": 2048, "prompt_tokens_details": map[string]int{"cached_tokens": 1024}}, "choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
 	}))
 	defer srv.Close()
 	t.Setenv("AI_BASE_URL", srv.URL+"/v1")
@@ -160,15 +160,14 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 				actions := map[string]string{}
 				if timingGame {
 					if in.Available["delayWithMilliSecond"] == nil || !strings.Contains(wire.Messages[0].Content, "delayWithMilliSecond:N") ||
-						!strings.Contains(string(in.Network), "el_mev_semantics") || !strings.Contains(string(in.Recent), `"epoch_estimate_gwei":"11005"`) ||
-						strings.Contains(string(in.Recent), `"validator_index":4`) {
+						!strings.Contains(string(in.Network), "el_mev_semantics") || len(in.EpochEarnings) != 1 || len(in.EpochEarnings[0].Rows) != 1 || in.EpochEarnings[0].Rows[0][9] != "11005" {
 						t.Errorf("unexpected timing game input: %s", wire.Messages[1].Content)
 					}
 					actions["BlockBeforeBroadCast"] = "delayWithMilliSecond:300"
 				}
 				reply := map[string]interface{}{"uid": in.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(in.Target, 10), Level: in.Level, Actions: actions}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: in.Self, AttackerStartSlot: int(in.Target), AttackerEndSlot: int(in.Target)}}}
 				content, _ := json.Marshal(reply)
-				json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
+				json.NewEncoder(w).Encode(map[string]interface{}{"usage": map[string]any{"prompt_tokens": 2048, "prompt_tokens_details": map[string]int{"cached_tokens": 1024}}, "choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
 			}))
 			defer srv.Close()
 			t.Setenv("AI_BASE_URL", srv.URL)
@@ -225,6 +224,9 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			var record roundlog.Record
 			if err := json.Unmarshal(journal, &record); err != nil {
 				t.Fatal(err)
+			}
+			if failure && record.Usage != nil || !failure && (record.Usage == nil || record.Usage.PromptTokens != 2048 || record.Usage.CachedTokens != 1024) {
+				t.Fatal(record.Usage)
 			}
 			var sent decisionInput
 			if json.Unmarshal(record.Input, &sent) != nil || sent.RewardView != "self_only" || !strings.Contains(sent.MemoryScope, "91 decisions") || !strings.Contains(string(record.Request), "仅提供自身收益") {
@@ -291,7 +293,7 @@ func TestTimingGameProtocolOptIns(t *testing.T) {
 			prompt := systemPrompt()
 			note := strings.TrimPrefix(prompt, base)
 			if !strings.HasPrefix(prompt, base) || (!ms && rate == "0" && note != "") ||
-				strings.Contains(note, "delayWithMilliSecond:N") != ms || strings.Contains(note, "credited_el_mev_gwei") != (rate != "0") ||
+				strings.Contains(note, "delayWithMilliSecond:N") != ms || strings.Contains(note, "el_mev_gwei") != (rate != "0") ||
 				strings.Contains(note, "1234567") || strings.Contains(note, "4321") {
 				t.Fatalf("unexpected protocol amendment %q", note)
 			}

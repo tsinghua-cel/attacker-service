@@ -13,10 +13,11 @@ go build -o build/bin/attacker ./cmd/attacker
 
 - `request_id`、`self_validator_index`、`current_slot`、`target_slot`、`strategy_level`：请求身份、观察截止 slot 和唯一目标 slot。
 - `network`：实际链参数（本实验 6 秒/slot、16 slots/epoch）、gwei 单位、收益估算规则和未覆盖项。
-- `recent_slots`：最近最多 32 个 slot，按时间排序，包含当前 slot。每项包括本地可获取的区块/竞争区块、proposer、原始接收时差、按委员会与 SSZ bitlist 解码的投票验证者、投票自身 slot/head/checkpoint、全部验证者收益快照，以及自身策略安装和实际 Hook 调用记录。
-- `available_actions`：与输出解析器相同的动作目录，给出延迟上限及已观察到的 canonical slot/root。当前执行器没有 `rePackAttestation`，因此不开放。
+- `recent_slots`：最近最多 32 个 slot，按时间排序，包含当前 slot。每项包括本地可获取的区块/竞争区块、proposer、接收时差（毫秒，保留一位小数）、按委员会与 SSZ bitlist 解码的投票验证者、投票自身 slot/head/checkpoint，以及自身策略安装和实际 Hook 调用记录。区块根采用窗口内唯一前缀。
+- `epoch_earnings`：每个 epoch 保留窗口内最后一次真实采样，以 `columns` 标注 `rows` 的列顺序。默认保留全部验证者，`self_only` 只保留自身。
+- `available_actions`：与输出解析器相同的动作目录，给出延迟上限及已观察到的 canonical slot 整数列表，完整根仅用于内部校验。当前执行器没有 `rePackAttestation`，因此不开放。
 
-收益的 `estimated_current_epoch_consensus_net_gwei` 是本 epoch 累计估计，包括已记账 proposer/sync 奖惩和“若 epoch 此刻结束”的临时 attestation 净奖励。不能把相邻 slot 的累计值相加，也不能把 epoch 重置当作损失。历史 slot 未实际采到收益时为 null；新启动时会补查区块/投票，不会把最新收益伪装成历史收益。余额不是单轮利润，执行层费用/MEV、运行成本和部分 slashing 惩罚仍未计入，不能据此声称测得完整经济净收益。
+原始观察的 `estimated_current_epoch_consensus_net_gwei` 是本 epoch 累计估计，包括已记账 proposer/sync 奖惩和“若 epoch 此刻结束”的临时 attestation 净奖励。不能把相邻 slot 的累计值相加，也不能把 epoch 重置当作损失。历史 slot 未实际采到收益时为 null；新启动时会补查区块/投票，不会把最新收益伪装成历史收益。余额不是单轮利润，执行层费用/MEV、运行成本和部分 slashing 惩罚仍未计入，不能据此声称测得完整经济净收益。
 
 `strategy_installed` 是计划，`hook_started`/`hook_returned` 是执行器事件，包含策略 UID、Hook、动作、命令及耗时。它们不代表网络接受；是否收录由后续区块投票观察提供独立证据。无执行记录也不等于没有履行职责。
 
@@ -33,6 +34,7 @@ go build -o build/bin/attacker ./cmd/attacker
 | `AI_DATA_DIR` | 无 | observation.json、最近 256 轮审计文件以及默认 agent-rounds.jsonl 的目录 |
 | `AI_ROUND_LOG_FILE` | `$AI_DATA_DIR/agent-rounds.jsonl` | 每 agent 独立的追加日志路径；两者均未设置时不落盘 |
 | `AI_TOKEN_LIMIT_FIELD` | `max_tokens` | 可设为 `max_completion_tokens`，用于 GPT-6.1 Sol 等推理模型 |
+| `AI_PROMPT_CACHE_KEY` | 不传 | 非空时作为 `prompt_cache_key` 发送，同一配置可共享 |
 | `AI_REASONING_EFFORT` | 不传 | 供应商支持时可设为 `low` 等值 |
 | `AI_MAX_ROUNDS` | `0`（不限） | 最多调用多少轮；失败也计数，达到后状态为 `completed`，进程继续采集 |
 | `AI_WARMUP_SLOTS` | `0` | 模型首次请求前等待的 slot 数，验收设为 4，给新区块接收时间和收益采样留出时间 |
@@ -72,11 +74,13 @@ go build -o build/bin/attacker ./cmd/attacker
  jq '{agent_id, started_at, input, output, status}' /data/ai/agent-rounds.jsonl
 ```
 
-## 职责驱动的 v3 输入与限时测试
+供应商返回用量时，`ai-selfish` 在日志的 `usage` 中记录 `prompt_tokens`、`cached_tokens`、`completion_tokens`、`reasoning_tokens` 和 `total_tokens`。
 
-输入新增 `schema_version=3.0`、`timing`、`self_duties`、`target_duty`、`data_quality`、`execution_mode`、`decision_history` 和 `finalized_attestation_rewards`。自身职责查询与采集 head 保持一致，head 变化时不发布该次职责；模型返回后再次验证新鲜职责。同一目标只请求一次，只允许该目标职责对应的 Hook。下一 epoch 的某类职责查询失败时显式标记未知，不伪造职责。
+## 职责驱动的 v4 输入与限时测试
 
-模型输入仅保留与收益相关的 12 项链常量。逐 slot 收益保留所有验证者的余额、epoch、已记账 proposer/sync 值、临时 attestation 值、累计估计及职责状态；收益估计字段名精简为 `epoch_estimate_gwei`。每个 slot 原始详细数据仍在完整 observation 中；已发给模型的精简输入保存在 JSONL。已 finalized 的 attestation 奖励单独提供，不代表完整净收益。查询 epoch 不晚于 finalized checkpoint epoch 减 2，并要求奖励 API 自身返回 finalized=true；API 不确认时 available=false，不把 checkpoint 的 finality 错套到该 epoch 的奖励。`not_due` 不表示漏投；epoch 切换不直接差分累计估计。
+输入包含 `schema_version=4.0`、`timing`、`self_duties`、`target_duty`、`data_quality`、`execution_mode`、`decision_history` 和 `finalized_attestation_rewards`。自身职责查询与采集 head 保持一致，head 变化时不发布该次职责；模型返回后再次验证新鲜职责。同一目标只请求一次，只允许该目标职责对应的 Hook。下一 epoch 的某类职责查询失败时显式标记未知，不伪造职责。
+
+模型输入仅保留与收益相关的 12 项链常量。`epoch_earnings` 的 `est` 汇总已记账 proposer/sync 值及临时 attestation 值，启用模拟 EL/MEV 时加上 `el_mev`。每个 slot 原始详细数据仍在完整 observation 中；已发给模型的精简输入保存在 JSONL。已 finalized 的 attestation 奖励单独提供，不代表完整净收益。查询 epoch 不晚于 finalized checkpoint epoch 减 2，并要求奖励 API 自身返回 finalized=true；API 不确认时 available=false，不把 checkpoint 的 finality 错套到该 epoch 的奖励。`nd`（not_due）不表示漏投；epoch 切换不直接差分累计估计。
 
 `decision_history` 只保存当前服务进程内最近若干次（默认上限 64）决策，重启不会自动恢复模型记忆。反馈包括 dry-run/未安装/尚未到目标的状态、实际 Hook 返回及 canonical 投票收录/出块计数；不声称因果收益归因。空动作可能没有额外 Hook 事件，零收录计数也不证明失败。
 

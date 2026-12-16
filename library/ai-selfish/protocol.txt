@@ -1,14 +1,11 @@
-调用方字段与执行约定（与上述策略目标配合使用）：
-- recent_slots 从旧到新，slot 为整数。blocks 可以包含竞争区块，canonical_at_observation 表示采样时是否位于本地链头的祖先链。node_receipt 为节点原始接收时间；null 表示未记录，不能以采集时间代替。
-- blocks[].votes 的 vote_slot 是投票自己的 slot；attesting_validator_indices 是按该分支委员会及 aggregation_bits 解码的验证者编号。head_root/source/target 是投票对象。null 和 unavailable_reason 表示未知，空数组表示确实没有包含投票。
-- earnings 是该观察 slot 实际采集的收益快照，包括采样时间、锚定 head_root/head_slot 和 validators 数组；未采样的历史 slot 不回填。金额为十进制 gwei 字符串。精简输入的 epoch_estimate_gwei（完整 observation.json 中的 estimated_current_epoch_consensus_net_gwei）是本 epoch 的累计估计，不能跨 slot 相加；balance_gwei 是余额，不是本轮收益。明确排除的执行层费用、运行成本等不能当作已测量的零值。
-- self_behavior 中 strategy_installed 仅说明规则安装；hook_started/hook_returned 说明执行器进入/返回动作，command 为执行器返回命令（0=正常继续，1=继续，2=终止本次提交，8=更新数据）。它们不证明投票或区块有效、被广播或被链收录。没有执行记录不等于没有履行职责。
-- available_actions 是本次执行器的完整允许目录，覆盖默认目录。当前 rePackAttestation 未实现，禁止输出；只接受列出的 Hook—动作组合。
-- 每个请求只决定 target_slot 一条规则；目标 slot 由调用方留出模型响应时间，未必紧接 current_slot。过期输出会被丢弃。actions:{} 明确完整替换该目标 slot 的旧动作。
-- 只返回提示词定义的 uid、slots、validator 三个字段，无 category、分析字段、Markdown 或说明文字。
-
-- schema_version=3.0：timing 区分 observed_at、request_at、wall_clock_slot、target_start_at 和截止时间；current_slot 仍指观察截止 slot。self_duties 是节点查询到的自身职责，target_duty 是本次选定职责。available_actions 只包含该职责可触发的 Hook；不得输出其他职责动作。
-- data_quality 给出窗口长度、区块/接收时间/收益的覆盖 slot 数和同步聚合不完整的区块数。缺失不等于零、延迟或未履职。sync_aggregate 计数是委员会位置数，不是不同验证者人数。
-- 精简 earnings.validators 字段：credited_proposer_gwei、credited_sync_gwei 是当前 epoch 已记账累计；provisional_attestation_gwei 是参与标记冻结时的临时估计，不是预期最终收益或已扣罚；epoch_estimate_gwei 是以上三项之和。attestation_duty_state=not_due 表示职责尚未到期，不能把临时负值归因为漏投；pending_inclusion_or_missing 不证明已经漏投。跨 epoch 不直接作差。participation_flags 分别说明 source/target/head 是否已包含。
-- finalized_attestation_rewards 是独立提供的已 finalized epoch 的 attestation 奖惩，不包含 proposer/sync/执行层收益；available=false 时保持未知。不能把它当作完整净收益或与当前 epoch 直接相加。
-- execution_mode=dry_run 表示本次仅调用和校验，策略不会安装。decision_history 显式提供本进程最近若干次决策（上限见 memory_scope）、状态及后续观察；没有隐含对话记忆。feedback 中的投票收录/出块只描述 canonical 观察，不证明是策略导致的收益；计数为零不证明失败。无动作的正常规则也可能没有额外 Hook 事件。
+调用方约定（schema_version=4.0）：
+- recent_slots 从旧到新。blocks 可含分叉，root/parent 是窗口内唯一的哈希前缀，proposer 为编号，canon 表示观察时位于本地链头祖先链。receipt_ms 是节点收到区块相对 slot 开始的毫秒数，receipt_src 为来源，sync 为签名位置数/总位置数（非人数）。
+- votes 按 network.vote_format 排列：[投票 slot, 委员会编号, 验证者编号数组, head, source, target, 可选缺失原因]。source/target 为 epoch:根前缀。同块同票合并去重。[] 表示无票，null 表示未知。
+- epoch_earnings 从旧到新，每个 epoch 只取窗口内最后一次实际采样，as_of_slot 为采样链头。rows 按 columns 排列，v 为编号，bal 为余额，duty_slot 为投票职责，notes 按编号说明缺失。金额为十进制 gwei 字符串。
+- duty_state：inc=included_all_flags，pend=pending_inclusion_or_missing，due=due_now，nd=not_due，unk=unknown。flags 三位 S/T/H 分别表示 source/target/head 已包含，- 表示未包含。nd 或 pend 不证明漏投。
+- prop/sync 为该 epoch 已记账的出块/同步累计，att_prov 为参与标记冻结时的临时投票净估计，未实际结算。est 为以上之和，不能跨快照求和或跨 epoch 直接作差。finalized_attestation_rewards 仅含独立已终局投票奖惩，available=false 表示未知。
+- data_quality 统计原始窗口覆盖，缺失不等于零、迟到或未履职。self_behavior 中 strategy_installed 仅表示安装，hook_started/hook_returned 表示进入/返回动作（command 0 正常继续，1 继续，2 终止提交，8 更新数据），不证明广播或收录。
+- decision_history 仅含 memory_scope 内的决策。feedback 的 state、hooks（返回次数）、votes/blocks（canonical 收录/出块次数）不能证明收益归因，零计数不证明失败。execution_mode=dry_run 仅校验，不安装。
+- timing 区分观察、请求、链上时钟、目标开始和截止时间。current_slot 为观察截止，self_duties 为自身职责，target_duty 为本轮选定职责。只决定 target_slot，可能不紧接 current_slot；过期输出丢弃。
+- available_actions 覆盖默认目录，只允许列出的 Hook 和动作。root_selectors.observed_slots 是可选 canonical 绝对 slot 整数列表，S 只能取其中整数。禁止 rePackAttestation。actions:{} 完整替换目标 slot 旧动作。
+- 只返回规定的 uid、slots、validator 三个字段，无 category、分析、Markdown 或说明。

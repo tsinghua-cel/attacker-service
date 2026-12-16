@@ -116,3 +116,35 @@ func TestModernAndLegacyTokenLimits(t *testing.T) {
 		t.Fatal("invalid field accepted")
 	}
 }
+
+func TestPromptCacheKeyAndUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, finish, usage string
+		want                     *Usage
+	}{
+		{"legacy", "", "stop", "", nil},
+		{"cache", "shared", "stop", `,"usage":{"prompt_tokens":2048,"completion_tokens":100,"total_tokens":2148,"prompt_tokens_details":{"cached_tokens":1536},"completion_tokens_details":{"reasoning_tokens":40}}`, &Usage{PromptTokens: 2048, CompletionTokens: 100, TotalTokens: 2148, CachedTokens: 1536, ReasoningTokens: 40}},
+		{"truncated", "shared", "length", `,"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}`, &Usage{PromptTokens: 100, CompletionTokens: 50, TotalTokens: 150}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AI_PROMPT_CACHE_KEY", " "+tc.key+" ")
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Error(err)
+				}
+				if key, ok := body["prompt_cache_key"]; ok != (tc.key != "") || ok && key != tc.key {
+					t.Error(body)
+				}
+				w.Write([]byte(`{"choices":[{"message":{"content":"text"},"finish_reason":"` + tc.finish + `"}]` + tc.usage + `}`))
+			}))
+			defer srv.Close()
+			cfg := FromEnv()
+			cfg.BaseURL, cfg.Model = srv.URL, "mock"
+			got, usage, err := cfg.CompleteWithUsage(context.Background(), "system", json.RawMessage(`{}`))
+			if (err != nil) != (tc.finish == "length") || got != "text" || (usage == nil) != (tc.want == nil) || usage != nil && *usage != *tc.want {
+				t.Fatalf("%q %+v %v", got, usage, err)
+			}
+		})
+	}
+}
