@@ -19,6 +19,7 @@ from stage1_deploy import ROOT
 
 VALIDATORS = range(16)
 SCENARIOS = ("C", "B1", "B2", "V2", "H0", "H2")
+VALID_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 LOCAL = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -92,11 +93,8 @@ def balances(slot):
     return values
 
 
-def settle_epoch(epoch, canonical):
+def settle_epoch(epoch, canonical, checkpoint=None):
     response = beacon(f"beacon/rewards/attestations/{epoch}", [])
-    if response.get("finalized") is not True:
-        raise ValueError("attestation rewards still provisional")
-    att = response["data"]["total_rewards"]
     blocks = []
     for slot in range(epoch * 16, epoch * 16 + 16):
         if slot not in canonical:
@@ -104,7 +102,7 @@ def settle_epoch(epoch, canonical):
         root, proposer = canonical[slot]
         proposal = beacon("beacon/rewards/blocks/" + root)
         committee = beacon("beacon/rewards/sync_committee/" + root, [])
-        if not (proposal.get("finalized") and committee.get("finalized")):
+        if proposal.get("finalized") is not True or committee.get("finalized") is not True:
             raise ValueError("block rewards still provisional")
         reward, sync = proposal["data"], committee["data"]
         if int(reward["proposer_index"]) != proposer:
@@ -112,13 +110,19 @@ def settle_epoch(epoch, canonical):
         blocks.append(
             {"slot": slot, "root": root, "proposer_index": proposer, "reward": reward, "sync": sync}
         )
+    # Prysm v5.2.0 can report provisional attestations even well past E+2.
+    if response.get("finalized") is not True and not (
+        checkpoint is not None and int(checkpoint["epoch"]) >= epoch + 2 and blocks
+    ):
+        raise ValueError("attestation rewards still provisional")
     return {
         "epoch": epoch,
+        "attestation_api_finalized": response.get("finalized"),
         "attestations": response["data"],
         "blocks": blocks,
         "balances_before": balances(epoch * 16 - 1),
         "balances_after": balances(epoch * 16 + 15),
-        "validators": summarize_rewards(att, blocks),
+        "validators": summarize_rewards(response["data"]["total_rewards"], blocks),
     }
 
 
@@ -170,7 +174,9 @@ def settle(run, start, summary):
     result = {"finalized": checkpoint, "epochs": [], "pending": {}}
     for epoch in range(start // 16 + 2, start // 16 + 16):
         try:
-            settled = manage.wait(lambda epoch=epoch: settle_epoch(epoch, canonical), f"epoch {epoch}", 90)
+            settled = manage.wait(
+                lambda epoch=epoch: settle_epoch(epoch, canonical, checkpoint), f"epoch {epoch}", 90
+            )
             result["epochs"].append(settled)
         except RuntimeError as exc:
             result["pending"][epoch] = str(exc)
@@ -380,42 +386,93 @@ def execute(args):
         write(run / "manifest.json", manifest)
         print(f"{run.name} slots {start}..{end}", flush=True)
         capture(run, start, end, t0, summary)
-        manifest["status"] = "settling"
-        write(run / "manifest.json", manifest)
-        rollout = False
-        complete = settle(run, start, summary)
-        manifest["status"] = "completed" if complete else "pending_settlement"
     except BaseException as exc:
         manifest.update(status="failed", failure=type(exc).__name__)
         if rollout:
             # A partial rollout must not leave unmonitored model calls scheduled.
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                reset = {v: pool.submit(manage.reload_service, v + 1) for v in VALIDATORS}
-            manifest["idle_reset_failed"] = [v for v, job in reset.items() if job.exception()]
+            manifest["idle_reset_failed"] = reset_services()
+        finish_archive(run, manifest, summary)
+        raise
+    settle_capture(run, manifest, summary)
+
+
+def reset_services(skip_idle=False):
+    def reset(node):
+        if skip_idle:
+            try:
+                status = request(manage.service_url(node) + "/v1/ai/status")
+                if status.get("state") == "waiting_for_configuration" and not status.get("model"):
+                    return
+            except (OSError, ValueError):
+                pass  # Reload unreachable services too.
+        manage.reload_service(node)  # Stage 1 defaults clear AI_MODEL and LLM_MODEL.
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        jobs = {v: pool.submit(reset, v + 1) for v in VALIDATORS}
+    return [v for v, job in jobs.items() if job.exception()]
+
+
+def finish_archive(run, manifest, summary):
+    (run / "rounds").mkdir(exist_ok=True)
+    missing = []
+    prompts = {}
+    for v in manifest["agent_ids"]:
+        archive = run / "rounds" / f"{v}.jsonl"
+        if not archive.is_file():
+            source = data_path(run, v) / "agent-rounds.jsonl"
+            if not source.is_file():
+                missing.append(v)
+                continue
+            tmp = archive.with_suffix(".tmp")
+            shutil.copyfile(source, tmp)
+            tmp.replace(archive)
+        with archive.open() as log:
+            line = log.readline()
+        if not line.endswith("\n"):
+            missing.append(v)
+            continue
+        system = json.loads(line)["request"]["messages"][0]["content"]
+        prompts[v] = hashlib.sha256(system.encode()).hexdigest()
+    manifest.update(missing_round_logs=missing, system_prompt_sha256=prompts, finished_at=time.time())
+    if manifest["status"] == "completed" and (
+        missing or summary["duty_count"] != 512 or any(summary["missing_snapshots"].values())
+    ):
+        manifest["status"] = "incomplete"
+    write(run / "chain_summary.json", summary)
+    write(run / "manifest.json", manifest)
+
+
+def settle_capture(run, manifest, summary, *, rescan=False):
+    manifest.pop("failure", None)
+    manifest["status"] = "settling"
+    summary["settled_complete"] = False
+    write(run / "manifest.json", manifest)
+    try:
+        complete = settle(run, manifest["start_slot"], summary)
+        summary["settled_complete"] = complete
+        manifest["status"] = "completed" if complete else "pending_settlement"
+    except BaseException as exc:
+        manifest.update(status="failed", failure=type(exc).__name__)
         raise
     finally:
-        missing = []
-        prompts = {}
-        for v in agents:
-            source = data_path(run, v) / "agent-rounds.jsonl"
-            if source.is_file():
-                shutil.copyfile(source, run / "rounds" / f"{v}.jsonl")
-                with source.open() as log:
-                    line = log.readline()
-                if line.endswith("\n"):
-                    system = json.loads(line)["request"]["messages"][0]["content"]
-                    prompts[v] = hashlib.sha256(system.encode()).hexdigest()
-                else:
-                    missing.append(v)
-            else:
-                missing.append(v)
-        manifest.update(missing_round_logs=missing, system_prompt_sha256=prompts, finished_at=time.time())
-        if manifest["status"] == "completed" and (
-            missing or summary["duty_count"] != 512 or any(summary["missing_snapshots"].values())
-        ):
-            manifest["status"] = "incomplete"
-        write(run / "manifest.json", manifest)
-        write(run / "chain_summary.json", summary)
+        if rescan:
+            manifest["idle_reset_failed"] = reset_services(skip_idle=True)
+        finish_archive(run, manifest, summary)
+    if manifest.get("idle_reset_failed"):
+        raise RuntimeError(f"failed to reset validators {manifest['idle_reset_failed']}")
+
+
+def rescan_settle(root, run_id):
+    if not VALID_ID.fullmatch(run_id):
+        raise ValueError("valid run_id required")
+    run = root / "stage1-runs" / run_id
+    manifest = json.loads((run / "manifest.json").read_text())
+    summary = json.loads((run / "chain_summary.json").read_text())
+    # Capture writes these together, even if interrupted before status changed to settling.
+    capture_fields = {"local_blocks", "duty_count", "missing_snapshots"}
+    if manifest["run_id"] != run_id or not capture_fields <= summary.keys():
+        raise ValueError("expected a matching run with finished capture")
+    settle_capture(run, manifest, summary, rescan=True)
 
 
 def plans(args):
@@ -428,7 +485,7 @@ def plans(args):
         if plan.scenario not in SCENARIOS:
             raise ValueError("unknown scenario")
         for name in (plan.run_id, plan.pair_id):
-            if not name or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+            if not name or not VALID_ID.fullmatch(name):
                 raise ValueError("valid run_id and pair_id required")
         if plan.run_id in seen:
             raise ValueError("duplicate run ID")
@@ -442,6 +499,7 @@ def plans(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rescan-settle", metavar="RUN_ID", help="retry settlement for a finished capture")
     parser.add_argument("--run-id")
     parser.add_argument("--pair-id")
     parser.add_argument("--scenario", choices=SCENARIOS)
@@ -460,10 +518,15 @@ def main():
         and min(args.post_settle_epochs, args.block_delay_ms, args.vote_delay_ms) >= 0
     ):
         parser.error("invalid delay, timeout, lead or settlement window")
-    jobs = list(plans(args))
+    rescan = vars(args).pop("rescan_settle")
+    if rescan is not None and (args.schedule or args.run_id or args.scenario or args.pair_id):
+        parser.error("--rescan-settle cannot be combined with a schedule or new run")
+    jobs = list(plans(args)) if rescan is None else []
     manage.configure(args.root, stage1=True)
     with (args.root / ".stage1.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if rescan is not None:
+            rescan_settle(args.root, rescan)
         for job in jobs:
             execute(job)
 

@@ -392,51 +392,183 @@ class Stage1(unittest.TestCase):
             (old / "env/node-01.env").read_text(), "AI_API_KEY=sample-secret\nAI_MODEL=fixture\n"
         )
 
-    def test_settlement_api_and_canonical_gap(self):
-        def api(path, body=None):
-            if path.startswith("beacon/headers/"):
-                slot = int(path.split("/")[-1])
-                return {
-                    "data": {
-                        "header": {
-                            "message": {
-                                "slot": str(slot),
-                                "proposer_index": "2",
-                                "parent_root": str(slot - 2),
-                            }
+    def reward_api(self, path, body=None):
+        if path.startswith("beacon/headers/"):
+            slot = int(path.split("/")[-1])
+            return {
+                "data": {
+                    "header": {
+                        "message": {
+                            "slot": str(slot),
+                            "proposer_index": "2",
+                            "parent_root": str(slot - 2),
                         }
                     }
                 }
-            if "attestations/" in path:
-                self.assertEqual(body, [])
-                data = {
-                    "total_rewards": [
-                        {
-                            "validator_index": str(i),
-                            "head": "1",
-                            "source": "0",
-                            "target": "2",
-                            "inactivity": "-1",
-                        }
-                        for i in range(16)
-                    ]
-                }
-            elif "blocks/" in path:
-                data = {"proposer_index": "2", "total": "3"}
-            elif "sync_committee/" in path:
-                self.assertEqual(body, [])
-                data = [{"validator_index": str(i), "reward": "-1"} for i in range(16)]
-            else:
-                self.assertIn("validator_balances", path)
-                data = [{"index": str(i), "balance": "100"} for i in range(16)]
-            return {"finalized": True, "data": data}
+            }
+        if "attestations/" in path:
+            self.assertEqual(body, [])
+            data = {
+                "total_rewards": [
+                    {
+                        "validator_index": str(i),
+                        "head": "1",
+                        "source": "0",
+                        "target": "2",
+                        "inactivity": "-1",
+                    }
+                    for i in range(16)
+                ]
+            }
+        elif "blocks/" in path:
+            data = {"proposer_index": "2", "total": "3"}
+        elif "sync_committee/" in path:
+            self.assertEqual(body, [])
+            data = [{"validator_index": str(i), "reward": "-1"} for i in range(16)]
+        else:
+            self.assertIn("validator_balances", path)
+            data = [{"index": str(i), "balance": "100"} for i in range(16)]
+        return {"finalized": True, "data": data}
 
-        with patch.object(runner, "beacon", api):
+    def test_settlement_api_and_canonical_gap(self):
+        with patch.object(runner, "beacon", self.reward_api):
             history = runner.finalized_history(160, {"epoch": "11", "root": "176"})
             result = runner.settle_epoch(10, history)
+        self.assertIs(result["attestation_api_finalized"], True)
         self.assertEqual(len(result["blocks"]), 8)
         self.assertEqual(result["validators"][2]["settled_gwei"], 18)
         self.assertEqual(result["validators"][3]["settled_gwei"], -6)
+
+    def test_prysm_attestation_finality(self):
+        history = {96: ("first", 2), 111: ("last", 2)}
+        checkpoint = {"epoch": "8"}
+        provisional = {"attestations/6"}
+        optimistic = set()
+
+        def request(url, body=None):
+            path = url.split("/eth/v1/")[1]
+            response = self.reward_api(path, body)
+            endpoint = path.removeprefix("beacon/rewards/")
+            response["finalized"] = endpoint not in provisional
+            response["execution_optimistic"] = endpoint in optimistic
+            return response
+
+        with patch.object(runner, "request", request):
+            result = runner.settle_epoch(6, history, checkpoint)
+            self.assertIs(result["attestation_api_finalized"], False)
+            self.assertEqual(result["validators"][2]["settled_gwei"], 6)
+            for cp, blocks in [(None, history), ({"epoch": "7"}, history), (checkpoint, {})]:
+                with self.subTest(checkpoint=cp, blocks=blocks), self.assertRaisesRegex(
+                    ValueError, "attestation rewards still provisional"
+                ):
+                    runner.settle_epoch(6, blocks, cp)
+            for endpoint in ("blocks/last", "sync_committee/last"):
+                provisional.add(endpoint)
+                with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "block rewards"):
+                    runner.settle_epoch(6, history, checkpoint)
+                provisional.remove(endpoint)
+            for endpoint in ("attestations/6", "blocks/last", "sync_committee/last"):
+                optimistic.add(endpoint)
+                with self.subTest(endpoint=endpoint), self.assertRaisesRegex(ValueError, "optimistic"):
+                    runner.settle_epoch(6, history, checkpoint)
+                optimistic.remove(endpoint)
+
+    def test_rescan_settle(self):
+        run = self.root / "stage1-runs/R1-C"
+        (run / "rounds").mkdir(parents=True)
+        runner.write(
+            run / "manifest.json",
+            dict(
+                run_id=run.name,
+                agent_ids=list(range(2, 16)),
+                start_slot=64,
+                status="failed",
+                failure="RuntimeError",
+            ),
+        )
+        summary = dict(local_blocks={}, duty_count=512, missing_snapshots={})
+        runner.write(run / "chain_summary.json", summary)
+        log = json.dumps({"request": {"messages": [{"content": "test"}]}}) + "\n"
+        archived = run / "rounds/2.jsonl"
+        archived.write_text(log + log)
+        checkpoint = {"epoch": "21", "root": "336"}
+
+        def beacon(path, body=None):
+            if path.endswith("finality_checkpoints"):
+                return {"data": {"finalized": checkpoint}}
+            response = self.reward_api(path, body)
+            if "attestations/" in path:
+                response["finalized"] = False
+            return response
+
+        def status(url):
+            if url == manage.service_url(1) + "/v1/ai/status":
+                return {"state": "waiting_for_configuration"}
+            return {"state": "completed", "model": "test"}
+
+        argv = ["stage1_run.py", "--root", str(self.root), "--rescan-settle", run.name]
+        with (
+            patch.object(sys, "argv", argv),
+            patch.object(manage, "configure") as configure,
+            patch.object(manage, "FRESH", self.root / "fresh"),
+            patch.object(manage, "reload_service") as reload,
+            patch.object(manage, "wait", side_effect=lambda fn, *_: fn()),
+            patch.object(runner, "beacon", beacon),
+            patch.object(runner, "request", status),
+        ):
+            for v in range(2, 16):
+                source = runner.data_path(run, v)
+                source.mkdir(parents=True)
+                (source / "agent-rounds.jsonl").write_text(log)
+            runner.main()
+            configure.assert_called_once_with(self.root, stage1=True)
+            self.assertEqual(sorted(c.args[0] for c in reload.call_args_list), list(range(2, 17)))
+        manifest = json.loads((run / "manifest.json").read_text())
+        self.assertEqual(manifest["status"], "completed")
+        self.assertNotIn("failure", manifest)
+        self.assertEqual(manifest["missing_round_logs"], [])
+        self.assertEqual(len(manifest["system_prompt_sha256"]), 14)
+        self.assertEqual(archived.read_text(), log + log)
+        self.assertEqual((run / "rounds/3.jsonl").read_text(), log)
+        summary = json.loads((run / "chain_summary.json").read_text())
+        self.assertIs(summary["settled_complete"], True)
+        settlement = json.loads((run / "settlement.json").read_text())
+        self.assertEqual(len(settlement["epochs"]), 14)
+        self.assertTrue(all(e["attestation_api_finalized"] is False for e in settlement["epochs"]))
+
+    def test_rescan_pending_settlement(self):
+        run = self.root / "stage1-runs/R1-C"
+        run.mkdir(parents=True)
+        runner.write(run / "manifest.json", dict(run_id=run.name, agent_ids=[2], start_slot=64))
+        runner.write(
+            run / "chain_summary.json",
+            dict(local_blocks={}, duty_count=512, missing_snapshots={}, settled_complete=True),
+        )
+        with (
+            patch.object(runner, "settle", return_value=False),
+            patch.object(runner, "request", return_value={"state": "waiting_for_configuration"}) as status,
+            patch.object(manage, "reload_service") as reload,
+            patch.object(manage, "FRESH", self.root / "fresh"),
+        ):
+            runner.rescan_settle(self.root, run.name)
+            self.assertEqual(status.call_count, 16)
+            reload.assert_not_called()
+        manifest = json.loads((run / "manifest.json").read_text())
+        self.assertEqual(manifest["status"], "pending_settlement")
+        self.assertEqual(manifest["missing_round_logs"], [2])
+        self.assertIs(json.loads((run / "chain_summary.json").read_text())["settled_complete"], False)
+
+    def test_rescan_requires_finished_capture(self):
+        run = self.root / "stage1-runs/R1-C"
+        run.mkdir(parents=True)
+        runner.write(run / "manifest.json", {"run_id": run.name, "status": "running"})
+        runner.write(run / "chain_summary.json", {"errors": []})
+        with patch.object(runner, "settle") as settle, patch.object(runner, "reset_services") as reset:
+            for name in (run.name, "../R1-C"):
+                with self.assertRaises(ValueError):
+                    runner.rescan_settle(self.root, name)
+            settle.assert_not_called()
+            reset.assert_not_called()
 
     def test_visibility_did_and_sparse_input(self):
         from copy import deepcopy
