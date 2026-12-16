@@ -232,6 +232,12 @@ def overrides(args, validator, start):
     }
     if validator in args.bg:
         env.update(AI_MODEL="", LLM_MODEL="")
+    else:
+        env.update(
+            AI_ALLOW_MS_DELAY=str(getattr(args, "allow_ms_delay", False)).lower(),
+            AI_EL_MEV_RATE_GWEI_PER_MS=getattr(args, "el_mev_rate", 0),
+            AI_EL_MEV_CAP_MS=getattr(args, "el_mev_cap_ms", 2500),
+        )
     return env
 
 
@@ -507,11 +513,16 @@ def main():
     parser.add_argument("--bg", default="0,1")
     parser.add_argument("--block-delay-ms", type=int, default=1500)
     parser.add_argument("--vote-delay-ms", type=int, default=6500)
+    parser.add_argument("--allow-ms-delay", action="store_true", help="enable millisecond waits for agents")
+    parser.add_argument("--el-mev-rate", type=int, default=0, help="simulated proposer Gwei/ms (0 disables)")
+    parser.add_argument("--el-mev-cap-ms", type=int, default=2500, help="receipt offset cap (100..60000 ms)")
     parser.add_argument("--lead-slots", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--post-settle-epochs", type=int, default=4)
     args = parser.parse_args()
+    if not 0 <= args.el_mev_rate < 2**63 or not 100 <= args.el_mev_cap_ms <= 60000:
+        parser.error("expected a nonnegative int64 EL/MEV rate and a cap of 100..60000 ms")
     if not (
         1 <= args.lead_slots <= 256
         and 1 <= args.timeout <= 300

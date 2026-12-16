@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -18,8 +20,20 @@ var policyPrompt string
 //go:embed protocol.txt
 var protocolPrompt string
 
+func allowMSDelay() bool {
+	enabled, _ := strconv.ParseBool(os.Getenv("AI_ALLOW_MS_DELAY"))
+	return enabled
+}
+
 func systemPrompt() string {
-	return strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
+	prompt := strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
+	if allowMSDelay() {
+		prompt += "\n- 本轮 available_actions 已启用 delayWithMilliSecond:N，可在列出的 Hook 相对等待 N 毫秒，覆盖默认动作说明。"
+	}
+	if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
+		prompt += "\n- 本轮 epoch_estimate_gwei 在共识层估计之上还包含 credited_el_mev_gwei，仅 canonical 区块计入执行层收益。"
+	}
+	return prompt
 }
 
 type decisionInput struct {
@@ -56,13 +70,32 @@ var hookActions = map[string][]string{
 	"BlockGetNewParentRoot": {"null", "modifyParentRoot"},
 }
 
+func allowedHooks(ms bool) map[string][]string {
+	if !ms {
+		return hookActions
+	}
+	hooks := make(map[string][]string, len(hookActions))
+	for hook, actions := range hookActions {
+		if slices.Contains(actions, "delayWithSecond") {
+			actions = append(slices.Clone(actions), "delayWithMilliSecond")
+		}
+		hooks[hook] = actions
+	}
+	return hooks
+}
+
 func actionCatalog(maxDelay int64, roots map[int64]string) map[string]interface{} {
-	return map[string]interface{}{
-		"hooks":               hookActions,
+	ms := allowMSDelay()
+	catalog := map[string]interface{}{
+		"hooks":               allowedHooks(ms),
 		"delayWithSecond":     map[string]interface{}{"parameter": "N: integer seconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay},
 		"root_selectors":      map[string]interface{}{"parameter": "S: observed canonical absolute block slot from this map; executor resolves by slot again, never an arbitrary root", "observed_slots": roots, "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
 		"unsupported_actions": []string{"rePackAttestation"},
 	}
+	if ms {
+		catalog["delayWithMilliSecond"] = map[string]interface{}{"parameter": "N: integer milliseconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay * 1000}
+	}
+	return catalog
 }
 
 func parseStrategy(content string, input decisionInput) (types.Strategy, error) {
@@ -97,22 +130,18 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 	if v.Index == nil || *v.Index != input.Self || v.Start == nil || v.End == nil || *v.Start != input.Target || *v.End != input.Target {
 		return types.Strategy{}, errors.New("validator scope must be self at the single target slot")
 	}
+	hooks := allowedHooks(allowMSDelay())
 	for hook, action := range rule.Actions {
 		if len(input.TargetDuty.Roles) > 0 && ((strings.HasPrefix(hook, "Attest") && !hasRole(input.TargetDuty.Roles, "attester")) || (strings.HasPrefix(hook, "Block") && !hasRole(input.TargetDuty.Roles, "proposer"))) {
 			return types.Strategy{}, errors.New("hook has no corresponding target duty")
 		}
 
 		parts := strings.Split(action, ":")
-		allowed := false
-		for _, name := range hookActions[hook] {
-			if parts[0] == name {
-				allowed = true
-			}
-		}
-		if !allowed {
+		if !slices.Contains(hooks[hook], parts[0]) {
 			return types.Strategy{}, fmt.Errorf("unsupported hook/action pair: %s", hook)
 		}
-		if parts[0] == "delayWithSecond" || strings.HasPrefix(parts[0], "modify") {
+		delay := parts[0] == "delayWithSecond" || parts[0] == "delayWithMilliSecond"
+		if delay || strings.HasPrefix(parts[0], "modify") {
 			if len(parts) != 2 {
 				return types.Strategy{}, errors.New("action requires one explicit integer parameter")
 			}
@@ -120,8 +149,12 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 			if err != nil || n < 0 || strconv.FormatInt(n, 10) != parts[1] {
 				return types.Strategy{}, errors.New("invalid action parameter")
 			}
-			if parts[0] == "delayWithSecond" {
-				if n > input.MaxDelay {
+			if delay {
+				limit := input.MaxDelay
+				if parts[0] == "delayWithMilliSecond" {
+					limit *= 1000
+				}
+				if n > limit {
 					return types.Strategy{}, errors.New("delay exceeds advertised bound")
 				}
 			} else {

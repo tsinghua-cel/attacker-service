@@ -8,6 +8,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from pathlib import Path
+from statistics import median
 
 from stage1_workbooks import export
 
@@ -100,8 +101,11 @@ def signals(snapshot, start, bg, thresholds):
     return result
 
 
-def classify(actions):
-    kinds = {a.split(":")[0] for a in actions.values() if a not in ("null", "delayWithSecond:0")}
+def classify(actions, allow_ms=False):
+    defaults = {"null", "delayWithSecond:0"}
+    if allow_ms:
+        defaults.add("delayWithMilliSecond:0")
+    kinds = {a.split(":")[0] for a in actions.values() if a not in defaults}
     return "+".join(sorted(kinds)) or "default"
 
 
@@ -191,7 +195,7 @@ def decisions(run, manifest, thresholds):
                         for h, a in rec["strategy"]["slots"][0]["actions"].items()
                         if h.startswith(PREFIX[role])
                     }
-                category = classify(actions) if state == "valid" else None
+                category = classify(actions, manifest.get("allow_ms_delay")) if state == "valid" else None
                 row = {
                     "validator_index": v,
                     "role": role,
@@ -268,11 +272,12 @@ def decisions(run, manifest, thresholds):
     return history, exposure, trajectories
 
 
-def result_row(history, role, label):
+def result_row(history, role, label, allow_ms=False):
     rows = [r for r in history if r["role"] == role and r["phase"] == label]
     valid = [r for r in rows if r["validity"] == "valid"]
     changed = [r for r in valid if r["policy"] != "default"]
-    late = [r for r in changed if "delayWithSecond" in r["policy"]]
+    delays = ("delayWithSecond", "delayWithMilliSecond") if allow_ms else ("delayWithSecond",)
+    late = [r for r in changed if any(delay in r["policy"] for delay in delays)]
     people = ids(valid)
     adjusted = ids(changed)
     return {
@@ -324,7 +329,7 @@ def execution_rows(run, manifest, history, chain):
                 inclusion_slot=inclusion if role == "attester" else None,
                 matched=matched,
                 request_id=decision["request_id"] if decision else None,
-                nondefault=None if actual is None else classify(actual) != "default",
+                nondefault=None if actual is None else classify(actual, manifest.get("allow_ms_delay")) != "default",
             )
         )
     return rows
@@ -387,6 +392,55 @@ def coverage(manifest, exposure, history):
     }
 
 
+def finalized_income(run, manifest, epochs):
+    """Join by finalized slot and root, independent of the observer's provisional fork choice."""
+    rate = manifest["el_mev_rate"]
+    cap = manifest.get("el_mev_cap_ms", 2500)
+    receipts = {
+        (block["slot"], block["root"]): {}
+        for epoch in epochs
+        for block in epoch["blocks"]
+    }
+    # Overlapping windows repeat a receipt. Keep the latest valid observation per node.
+    for obs in snapshots(run) if receipts else ():
+        observer = int(obs["validator_index"])
+        for slot in obs["recent_slots"]:
+            for block in slot.get("blocks") or []:
+                samples = receipts.get((slot["slot"], block["root"]))
+                ms = (block.get("node_receipt") or {}).get("since_slot_start_ms")
+                if samples is None or type(ms) not in (float, int) or not math.isfinite(ms) or ms < 0:
+                    continue
+                if observer not in samples or obs["current_slot"] > samples[observer][0]:
+                    samples[observer] = (obs["current_slot"], ms)
+
+    for epoch in epochs:
+        totals = Counter()
+        missing = defaultdict(list)
+        for block in epoch["blocks"]:
+            v = block["proposer_index"]
+            samples = receipts[block["slot"], block["root"]]
+            if not samples:
+                missing[v].append(block["slot"])
+                continue
+            # Match math.Round for nonnegative offsets, including half milliseconds.
+            ms = median(ms for _, ms in samples.values())
+            totals[v] += min(cap, math.floor(ms + 0.5)) * rate
+        for row in epoch["validators"]:
+            v = row["validator_index"]
+            cl = int(row["settled_gwei"]) if row.get("settled_gwei") is not None else None
+            el = None if missing[v] else totals[v]
+            yield dict(
+                epoch=epoch["epoch"],
+                phase=phase(epoch["epoch"] * 16 - manifest["start_slot"]),
+                validator_index=v,
+                agent=v in manifest["agent_ids"],
+                cl_settled_gwei=cl,
+                el_mev_gwei=el,
+                settled_gwei=cl + el if cl is not None and el is not None else None,
+                missing_receipt_slots=missing[v],
+            )
+
+
 def analyze(run, thresholds):
     m = json.loads((run / "manifest.json").read_text())
     if "start_slot" not in m:
@@ -397,15 +451,32 @@ def analyze(run, thresholds):
     rows = execution_rows(run, m, history, chain)
     settled = defaultdict(dict)
     path = run / "settlement.json"
-    if path.exists():
-        for epoch in json.loads(path.read_text())["epochs"]:
+    epochs = json.loads(path.read_text())["epochs"] if path.exists() else []
+    mev_enabled = m.get("el_mev_rate", 0) > 0
+    income = list(finalized_income(run, m, epochs)) if mev_enabled else []
+    if mev_enabled:
+        for row in income:
+            if row["agent"] and row["settled_gwei"] is not None:
+                settled[row["phase"]][row["epoch"], row["validator_index"]] = row["settled_gwei"]
+    else:
+        for epoch in epochs:
             e = epoch["epoch"]
             for row in epoch["validators"]:
                 v = row["validator_index"]
                 if v in m["agent_ids"] and row.get("settled_gwei") is not None:
                     settled[phase(e * 16 - m["start_slot"])][e, v] = int(row["settled_gwei"])
-    results = [result_row(history, role, label) for role in ROLES for label in PHASES]
+    results = [
+        result_row(history, role, label, m.get("allow_ms_delay")) for role in ROLES for label in PHASES
+    ]
     executed = [execution_row(rows, label, settled) for label in PHASES]
+    if mev_enabled:
+        for result in executed:
+            complete = [
+                r for r in income
+                if r["agent"] and r["phase"] == result["phase"] and r["settled_gwei"] is not None
+            ]
+            for key in ("cl_settled_gwei", "el_mev_gwei", "settled_gwei"):
+                result[key] = sum(r[key] for r in complete) if complete else None
     # Keep raw diagnostic counts, but suppress rates where the denominator is unknown.
     if m.get("missing_round_logs"):
         for row in results:
@@ -440,6 +511,7 @@ def analyze(run, thresholds):
         )
     return {
         "manifest": m,
+        **({"settlement": income} if mev_enabled else {}),
         "path": str(run),
         "results": results,
         "execution": executed,

@@ -9,10 +9,62 @@ NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 ET.register_namespace("x", NS[1:-1])
 
 
-def fill(source, target, updates):
+def settlement_sheet(template, runs):
+    """Append the breakdown without moving any of the template's formula references."""
+    if not any("settlement" in run for run in runs):
+        return {}
+    book = ET.fromstring(template.read("xl/workbook.xml"))
+    rels = ET.fromstring(template.read("xl/_rels/workbook.xml.rels"))
+    types = ET.fromstring(template.read("[Content_Types].xml"))
+    sheets = book.find(NS + "sheets")
+    number = max(int(sheet.get("sheetId")) for sheet in sheets) + 1
+    path = f"xl/worksheets/sheet{number}.xml"
+    rel = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    ET.SubElement(sheets, NS + "sheet", {"name": "收益明细", "sheetId": str(number), f"{{{rel}}}id": "rIdIncome"})
+    ET.SubElement(rels, rels[0].tag, Id="rIdIncome", Type=rel + "/worksheet", Target="/" + path)
+    ET.SubElement(
+        types, types.find("{*}Override").tag, PartName="/" + path,
+        ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml",
+    )
+    sheet = ET.Element(NS + "worksheet")
+    columns = ET.SubElement(sheet, NS + "cols")
+    ET.SubElement(columns, NS + "col", min="1", max="9", width="24", customWidth="1")
+    data = ET.SubElement(sheet, NS + "sheetData")
+
+    def append(values):
+        row = ET.SubElement(data, NS + "row", r=str(len(data) + 1))
+        for letter, value in zip(string.ascii_uppercase, values):
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                value = int(value)
+            # Excel only keeps 15 significant digits in numeric cells.
+            kind = "n" if isinstance(value, int) and abs(value) < 10**15 else "str"
+            cell = ET.SubElement(row, NS + "c", r=letter + row.get("r"), t=kind)
+            ET.SubElement(cell, NS + "v").text = str(value)
+
+    fields = ("phase", "epoch", "validator_index", "agent", "cl_settled_gwei", "el_mev_gwei", "settled_gwei")
+    append(["run_id", *fields, "missing_receipt_slots"])
+    for run in runs:
+        for entry in run.get("settlement", []):
+            missing = ",".join(map(str, entry["missing_receipt_slots"]))
+            append([run["manifest"]["run_id"], *(entry[k] for k in fields), missing or None])
+    return {
+        "xl/workbook.xml": book,
+        "xl/_rels/workbook.xml.rels": rels,
+        "[Content_Types].xml": types,
+        path: sheet,
+    }
+
+
+def fill(source, target, updates, runs=()):
     with zipfile.ZipFile(source) as template, zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as out:
-        for name in template.namelist():
-            content = template.read(name)
+        extra = settlement_sheet(template, runs)
+        for name in dict.fromkeys([*template.namelist(), *extra]):
+            if name in extra:
+                content = ET.tostring(extra[name], encoding="utf-8", xml_declaration=True)
+            else:
+                content = template.read(name)
             if name in updates:
                 root = ET.fromstring(content)
                 cells = {c.get("r"): c for c in root.iter(NS + "c")}
@@ -48,7 +100,7 @@ def brief(run, templates, out):
     for number, row in enumerate(run["brief"], 21):
         values = [",".join(map(str, row[k])) or "无" for k in ("seen", "proposer", "attester")]
         put(updates, 1, number, 3, [*values, row["average"]])
-    fill(templates / "第一阶段实验方案（简版）.xlsx", out, updates)
+    fill(templates / "第一阶段实验方案（简版）.xlsx", out, updates, [run])
 
 
 def full(report, templates, out):
@@ -121,7 +173,7 @@ def full(report, templates, out):
             values = c["nondefault_rate"] + c["late_rate"]
         put(updates, 5, row, 2, [c["pair_id"]])
         put(updates, 5, row, 5, values)
-    fill(templates / "第一阶段实验方案.xlsx", out, updates)
+    fill(templates / "第一阶段实验方案.xlsx", out, updates, report["runs"])
 
 
 def export(report, templates, out):
@@ -160,5 +212,17 @@ def export(report, templates, out):
                 f"|{r['phase']}|{r['valid']}|{r['missed_duty']}|{missing}|"
                 f"{r['settled']}/{r['due']}|{average}|"
             )
+        if "settlement" in run:
+            text.extend([
+                "",
+                "下表仅汇总已结算的智能体收益。模拟 EL/MEV 取最终链区块各节点有效接收偏移的中位数，"
+                "每节点取最近一次有效记录。若无有效记录，该提议者所在 epoch 的总额待定。逐人明细见工作簿「收益明细」。",
+                "",
+                "|阶段|cl_settled_gwei|el_mev_gwei|settled_gwei|",
+                "|---|---:|---:|---:|",
+            ])
+            for r in run["execution"]:
+                values = [r[k] for k in ("phase", "cl_settled_gwei", "el_mev_gwei", "settled_gwei")]
+                text.append("|" + "|".join("待结算" if v is None else str(v) for v in values) + "|")
         text.append("")
     (out / "summary.md").write_text("\n".join(text))

@@ -43,6 +43,7 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 	if err := json.Unmarshal(obs.Recent, &slots); err != nil {
 		return nil, nil, quality, err
 	}
+	mev := newMEVCredits(network)
 	if rules, ok := network["reward_rules"].(map[string]interface{}); ok {
 		if constants, ok := rules["constants"].(map[string]interface{}); ok {
 			filtered := map[string]interface{}{}
@@ -53,7 +54,12 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 			}
 			rules["constants"] = filtered
 		}
-		rules["earnings_semantics"] = "credited proposer/sync are realized epoch-to-date; provisional_attestation_gwei assumes participation freezes now, NOT expected final profit or an incurred penalty; not_due is not a failure; epoch_estimate_gwei resets each epoch; balance is not profit; never sum snapshots"
+		semantics := "credited proposer/sync are realized epoch-to-date; provisional_attestation_gwei assumes participation freezes now, NOT expected final profit or an incurred penalty; not_due is not a failure; epoch_estimate_gwei resets each epoch; balance is not profit; never sum snapshots"
+		if mev != nil {
+			includeMEVRules(rules)
+			semantics += ". epoch_estimate_gwei includes cl_epoch_estimate_gwei plus credited_el_mev_gwei from canonical blocks with known receipts in this window through this slot of the same epoch"
+		}
+		rules["earnings_semantics"] = semantics
 	}
 	quality.WindowSlots = len(slots)
 	for _, slot := range slots {
@@ -66,6 +72,9 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 			block, ok := item.(map[string]interface{})
 			if !ok {
 				continue
+			}
+			if mev != nil {
+				mev.creditBlock(slot, block)
 			}
 			if block["node_receipt"] != nil {
 				hasReceipt = true
@@ -105,6 +114,9 @@ func compactObservation(obs observationInput) (json.RawMessage, json.RawMessage,
 					}
 				}
 				row["epoch_estimate_gwei"] = v["estimated_current_epoch_consensus_net_gwei"]
+				if mev != nil {
+					mev.addToEstimate(slot, row)
+				}
 				row["credited_proposer_gwei"], row["credited_sync_gwei"], row["provisional_attestation_gwei"] = nil, nil, nil
 				if credits, ok := v["credited_current_epoch"].(map[string]interface{}); ok {
 					row["credited_proposer_gwei"], row["credited_sync_gwei"] = credits["proposer_gwei"], credits["sync_committee_net_gwei"]
@@ -253,7 +265,7 @@ func selfRewards(raw json.RawMessage, self int, finalized bool) (json.RawMessage
 func dutyCatalog(maxDelay int64, roots map[int64]string, duty types.AIDuty) map[string]interface{} {
 	catalog := actionCatalog(maxDelay, roots)
 	hooks := map[string][]string{}
-	for hook, actions := range hookActions {
+	for hook, actions := range catalog["hooks"].(map[string][]string) {
 		if strings.HasPrefix(hook, "Attest") && hasRole(duty.Roles, "attester") || strings.HasPrefix(hook, "Block") && hasRole(duty.Roles, "proposer") {
 			hooks[hook] = actions
 		}

@@ -159,3 +159,96 @@ func TestHistoryLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestMEVObservation(t *testing.T) {
+	network := `{"slots_per_epoch":16,"reward_rules":{"excludes":["execution-layer fees/MEV","costs"],"excluded_or_unavailable":["execution fees/MEV","other"],"execution_fees_gwei":null}}`
+	recent := `[
+    {"slot":13,"blocks":[{"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":1.5}}]},
+    {"slot":14,"blocks":[
+        {"canonical_at_observation":false,"proposer_index":3,"node_receipt":{"since_slot_start_ms":999}},
+        {"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":123.49}}],
+        "earnings":{"validators":[{"validator_index":3,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"-10","credited_current_epoch":{"proposer_gwei":"9"}},{"validator_index":4,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"7"}]}},
+    {"slot":15,"blocks":[{"canonical_at_observation":true,"proposer_index":"4","node_receipt":{"since_slot_start_ms":9000}}],
+        "earnings":{"validators":[{"validator_index":3,"epoch":0,"estimated_current_epoch_consensus_net_gwei":"8"},{"validator_index":4,"epoch":0,"estimated_current_epoch_consensus_net_gwei":null}]}},
+    {"slot":16,"blocks":[
+        {"canonical_at_observation":true,"proposer_index":3,"node_receipt":null},
+        {"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":-0.1}},
+        {"canonical_at_observation":true,"proposer_index":3,"node_receipt":{"since_slot_start_ms":"12"}},
+        {"canonical_at_observation":false},
+        {"proposer_index":3,"node_receipt":{"since_slot_start_ms":12}}],
+        "earnings":{"validators":[{"validator_index":3,"epoch":1,"estimated_current_epoch_consensus_net_gwei":"-1"}]}}
+    ]`
+	obs := observationInput{Network: json.RawMessage(network), Recent: json.RawMessage(recent)}
+	for _, rate := range []string{"", "0", "-5", "bad"} {
+		t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", rate)
+		n, r, _, err := compactObservation(obs)
+		if err != nil || strings.Contains(string(n)+string(r), "el_mev") || !strings.Contains(string(r), `"epoch_estimate_gwei":"-10"`) {
+			t.Fatal(rate, string(n), string(r), err)
+		}
+	}
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
+	t.Setenv("AI_EL_MEV_CAP_MS", "")
+	n, r, _, err := compactObservation(obs)
+	if err != nil || string(obs.Recent) != recent || string(obs.Network) != network {
+		t.Fatal("changed source", err)
+	}
+	for _, want := range []string{`"excludes":["costs"]`, `"excluded_or_unavailable":["other"]`, `"el_mev_semantics"`, "no fixed formula is assumed", "credited_el_mev_gwei"} {
+		if !strings.Contains(string(n), want) {
+			t.Fatal(string(n))
+		}
+	}
+	for _, secret := range []string{"1000", "2500", "rate_gwei", "cap_ms", "execution_fees_gwei"} {
+		if strings.Contains(string(n), secret) {
+			t.Fatal(string(n))
+		}
+	}
+	var slots []struct {
+		Blocks   []map[string]interface{}
+		Earnings struct{ Validators []map[string]interface{} }
+	}
+	if err := json.Unmarshal(r, &slots); err != nil {
+		t.Fatal(err)
+	}
+	for i, values := range [][]interface{}{{"2000"}, {"0", "123000"}, {"2500000"}, {nil, nil, nil, "0", nil}} {
+		for j, want := range values {
+			if val, ok := slots[i].Blocks[j]["el_mev_gwei"]; !ok || val != want {
+				t.Fatal(i, j, val)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		i, j      int
+		credit    string
+		cl, total interface{}
+	}{
+		{1, 0, "125000", "-10", "124990"}, {1, 1, "0", "7", "7"}, {2, 0, "125000", "8", "125008"}, {2, 1, "2500000", nil, nil}, {3, 0, "0", "-1", "-1"},
+	} {
+		row := slots[tc.i].Earnings.Validators[tc.j]
+		if row["credited_el_mev_gwei"] != tc.credit || row["epoch_estimate_gwei"] != tc.total || row["cl_epoch_estimate_gwei"] != tc.cl {
+			t.Fatal(row)
+		}
+	}
+	if slots[1].Earnings.Validators[0]["credited_proposer_gwei"] != "9" {
+		t.Fatal("CL credits changed")
+	}
+	if err := restrictRewards(&obs, 3); err != nil {
+		t.Fatal(err)
+	}
+	_, self, _, err := compactObservation(obs)
+	if err != nil || strings.Contains(string(self), `"validator_index":4`) || !strings.Contains(string(self), `"credited_el_mev_gwei":"125000"`) {
+		t.Fatal(string(self), err)
+	}
+}
+
+func TestMEVCap(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1")
+	for value, want := range map[string]string{"99": "2500", "100": "100", "60000": "60000", "60001": "2500", "bad": "2500"} {
+		t.Setenv("AI_EL_MEV_CAP_MS", value)
+		m := newMEVCredits(map[string]interface{}{})
+		block := map[string]interface{}{"canonical_at_observation": true, "node_receipt": map[string]interface{}{"since_slot_start_ms": 70000.0}}
+		m.creditBlock(nil, block)
+		if block["el_mev_gwei"] != want {
+			t.Fatal(value, block)
+		}
+	}
+}

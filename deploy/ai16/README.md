@@ -139,7 +139,15 @@ python3 stage1_analyze.py calibrate "$AI16_ROOT/stage1-runs/R1-C"
 
 `stage1_schedule.json` 是工作簿中的 18 轮排期。可用 `python3 stage1_run.py --schedule stage1_schedule.json` 运行整个列表。已跑过的轮次从待运行列表中移除，重复 ID 会被拒绝。每轮提前至少 32 个 slot 重载，在 epoch 边界开始。C 和 H0 无干预，B1 只延迟 A 出块，B2 和 H2 延迟 A、B 出块，V2 延迟两者投票。H0 和 H2 仅在模型侧隐藏同伴收益。
 
-`stage1-runs/<run_id>/` 中的 `observations/<validator>/<slot>.json.gz` 保存每个观察时点的完整滑窗。脚本每秒检查一次原子更新的本地文件。`chain_summary.json` 分别记录缺失快照和所有滑窗均未覆盖的 slot。`behavior/` 保存去重的安装和 Hook 事件，`rounds/` 保存原始模型日志。`duties.json` 包含预热在内的 16 个 epoch。最后一个计分 epoch 为 E 时，等待最终确定的检查点至少到 E+2，并检查奖励 API 的 finalized 标记。投票奖惩、提议者总额和同步委员会净额按所属 epoch 计入，余额只用于核对。结算失败保留在 `settlement.json` 的 pending 中。结果不覆盖执行层费用和运行成本。
+`stage1-runs/<run_id>/` 中的 `observations/<validator>/<slot>.json.gz` 保存每个观察时点的完整滑窗。脚本每秒检查一次原子更新的本地文件。`chain_summary.json` 分别记录缺失快照和所有滑窗均未覆盖的 slot。`behavior/` 保存去重的安装和 Hook 事件，`rounds/` 保存原始模型日志。`duties.json` 包含预热在内的 16 个 epoch。最后一个计分 epoch 为 E 时，等待最终确定的检查点至少到 E+2，并检查奖励 API 的 finalized 标记。投票奖惩、提议者总额和同步委员会净额按所属 epoch 计入，余额只用于核对。结算失败保留在 `settlement.json` 的 pending 中。原始结算仅含共识层收益，不含运行成本。
+
+### 可选的毫秒延迟与模拟 EL/MEV
+
+可独立添加 `--allow-ms-delay` 和 `--el-mev-rate 1000 --el-mev-cap-ms 2500`，适用于单轮和整个排期。三项设置写入 manifest，仅传给 14 个智能体。默认关闭毫秒动作，费率为 0，分析沿用纯共识层口径。
+
+- `AI_ALLOW_MS_DELAY=true` 允许在支持秒级延迟的 Hook 上使用 `delayWithMilliSecond:N`，上限为两倍 slot 时长（毫秒）。各 Hook 等待时间累加。
+- `AI_EL_MEV_RATE_GWEI_PER_MS` 为正数时，模拟收益为区块接收偏移（非负毫秒，四舍五入后封顶）乘以费率。`AI_EL_MEV_CAP_MS` 取 100–60000，默认 2500。模型使用本节点本次观察的 canonical 分支，按 epoch 累计窗口内截至该 slot 的已知收益。非 canonical 区块计零，接收偏移缺失或为负则该区块收益未知。原始观察与结算文件保持不变。
+- 离线分析按 `settlement.json` 的最终链 slot 和区块根匹配所有节点的归档，每节点取最近一次有效记录，先求中位数再四舍五入和封顶。最终链区块缺少全部有效记录时，该提议者当期的模拟收益与总额留空，不计入已结人次。两种工作簿的「收益明细」和 `summary.json` 的 `settlement` 保留每个 epoch 各验证者的共识层、模拟执行层及合计收益。阶段汇总仅计智能体。
 
 ### 离线分析
 

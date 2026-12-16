@@ -2,9 +2,12 @@ package aiselfish
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/tsinghua-cel/attacker-service/strategy/slotstrategy"
 	"github.com/tsinghua-cel/attacker-service/types"
 )
 
@@ -17,6 +20,7 @@ func testResponse(actions map[string]string) string {
 	return string(data)
 }
 func TestSingleSlotContract(t *testing.T) {
+	t.Setenv("AI_ALLOW_MS_DELAY", "")
 	good := testResponse(map[string]string{"AttestBeforeSign": "modifyAttestHead:30", "BlockBeforePropose": "delayWithSecond:2"})
 	if s, err := parseStrategy(good, testInput()); err != nil || s.Uid != "round-1" || s.Category != "ai-selfish" {
 		t.Fatalf("%+v %v", s, err)
@@ -44,6 +48,70 @@ func TestSingleSlotContract(t *testing.T) {
 	for _, response := range bad {
 		if _, err := parseStrategy(response, testInput()); err == nil {
 			t.Errorf("accepted %s", response)
+		}
+	}
+}
+
+func TestMillisecondHooksAndExecutor(t *testing.T) {
+	t.Setenv("AI_ALLOW_MS_DELAY", "true")
+	in := testInput()
+	catalog := actionCatalog(in.MaxDelay, nil)
+	limits := catalog["delayWithMilliSecond"].(map[string]interface{})
+	if limits["min"] != 0 || limits["max"] != int64(12000) || limits["parameter"] != "N: integer milliseconds, relative wait at hook; waits across hooks accumulate" {
+		t.Fatal(limits)
+	}
+	actions := map[string]string{}
+	for _, role := range []string{"attester", "proposer"} {
+		in.TargetDuty.Roles = []string{role}
+		hooks := dutyCatalog(in.MaxDelay, nil, in.TargetDuty)["hooks"].(map[string][]string)
+		for hook, available := range hooks {
+			if strings.HasPrefix(hook, "Attest") != (role == "attester") || slices.Contains(available, "delayWithMilliSecond") != slices.Contains(available, "delayWithSecond") {
+				t.Fatal(role, hook, available)
+			}
+			if hook == "BlockGetNewParentRoot" {
+				continue
+			}
+			actions[hook] = "delayWithMilliSecond:1"
+			for _, param := range []string{"0", "750", "12000"} {
+				if _, err := parseStrategy(testResponse(map[string]string{hook: "delayWithMilliSecond:" + param}), in); err != nil {
+					t.Fatal(hook, err)
+				}
+			}
+		}
+	}
+	if len(actions) != 7 {
+		t.Fatal(actions)
+	}
+	for _, hook := range []string{"BlockGetNewParentRoot", "AttestBeforeSign", "BlockAfterSign"} {
+		if _, err := parseStrategy(testResponse(map[string]string{hook: "delayWithMilliSecond:1"}), in); err == nil {
+			t.Fatal(hook)
+		}
+	}
+	for _, suffix := range []string{"", ":", ":-1", ":-0", ":+1", ":01", ": 1", ":1 ", ":1:2", ":1.0", ":1e3", ":12001", ":9223372036854775808"} {
+		if _, err := parseStrategy(testResponse(map[string]string{"BlockBeforeSign": "delayWithMilliSecond" + suffix}), in); err == nil {
+			t.Fatal(suffix)
+		}
+	}
+	in.TargetDuty.Roles = []string{"attester", "proposer"}
+	strategy, err := parseStrategy(testResponse(actions), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsed, err := slotstrategy.ParseToInternalSlotStrategy(nil, strategy.Slots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for hook := range actions {
+		start := time.Now()
+		response := parsed[0].Actions[hook].RunAction(nil, in.Target, "")
+		if response.Cmd != types.CMD_NULL || time.Since(start) < time.Millisecond {
+			t.Fatal(hook, response)
+		}
+	}
+	for _, val := range []string{"false", "", "invalid"} {
+		t.Setenv("AI_ALLOW_MS_DELAY", val)
+		if _, err := parseStrategy(testResponse(actions), in); err == nil || actionCatalog(12, nil)["delayWithMilliSecond"] != nil {
+			t.Fatal("leaked opt-in", val)
 		}
 	}
 }

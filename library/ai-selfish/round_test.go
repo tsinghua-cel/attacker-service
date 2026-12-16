@@ -24,6 +24,7 @@ type roundBackend struct {
 	mu      sync.Mutex
 	status  types.AIStatus
 	applied chan types.Strategy
+	recent  json.RawMessage
 }
 
 func (b *roundBackend) AIObservation() json.RawMessage {
@@ -31,7 +32,11 @@ func (b *roundBackend) AIObservation() json.RawMessage {
 	for n := int64(1); n <= 16; n++ {
 		duties.Opportunities = append(duties.Opportunities, types.AIDuty{Slot: common.CurrentSlot() + n, Roles: []string{"attester", "proposer"}})
 	}
-	d, _ := json.Marshal(map[string]interface{}{"self_duties": duties, "current_slot": common.CurrentSlot(), "observed_at": time.Now().UTC(), "network": map[string]int{"seconds_per_slot": 6, "slots_per_epoch": 16}, "recent_slots": []map[string]interface{}{{"slot": common.CurrentSlot(), "blocks": []interface{}{}, "earnings": nil}}})
+	recent := b.recent
+	if recent == nil {
+		recent, _ = json.Marshal([]map[string]interface{}{{"slot": common.CurrentSlot(), "blocks": []interface{}{}, "earnings": nil}})
+	}
+	d, _ := json.Marshal(map[string]interface{}{"self_duties": duties, "current_slot": common.CurrentSlot(), "observed_at": time.Now().UTC(), "network": map[string]int{"seconds_per_slot": 6, "slots_per_epoch": 16}, "recent_slots": recent})
 	return d
 }
 func (b *roundBackend) AIStatus() types.AIStatus                  { b.mu.Lock(); defer b.mu.Unlock(); return b.status }
@@ -125,8 +130,16 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 }
 
 func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
-	for _, failure := range []bool{false, true} {
-		t.Run(strconv.FormatBool(failure), func(t *testing.T) {
+	for _, scenario := range []string{"default", "provider_failure", "timing_game"} {
+		t.Run(scenario, func(t *testing.T) {
+			failure := scenario == "provider_failure"
+			timingGame := scenario == "timing_game"
+			t.Setenv("AI_ALLOW_MS_DELAY", strconv.FormatBool(timingGame))
+			t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
+			if timingGame {
+				t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
+				t.Setenv("AI_EL_MEV_CAP_MS", "2500")
+			}
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				calls.Add(1)
@@ -144,7 +157,16 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 					t.Error(err)
 					return
 				}
-				reply := map[string]interface{}{"uid": in.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(in.Target, 10), Level: in.Level, Actions: map[string]string{}}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: in.Self, AttackerStartSlot: int(in.Target), AttackerEndSlot: int(in.Target)}}}
+				actions := map[string]string{}
+				if timingGame {
+					if in.Available["delayWithMilliSecond"] == nil || !strings.Contains(wire.Messages[0].Content, "delayWithMilliSecond:N") ||
+						!strings.Contains(string(in.Network), "el_mev_semantics") || !strings.Contains(string(in.Recent), `"epoch_estimate_gwei":"11005"`) ||
+						strings.Contains(string(in.Recent), `"validator_index":4`) {
+						t.Errorf("unexpected timing game input: %s", wire.Messages[1].Content)
+					}
+					actions["BlockBeforeBroadCast"] = "delayWithMilliSecond:300"
+				}
+				reply := map[string]interface{}{"uid": in.RequestID, "slots": []types.SlotStrategy{{Slot: strconv.FormatInt(in.Target, 10), Level: in.Level, Actions: actions}}, "validator": []types.ValidatorStrategy{{ValidatorIndex: in.Self, AttackerStartSlot: int(in.Target), AttackerEndSlot: int(in.Target)}}}
 				content, _ := json.Marshal(reply)
 				json.NewEncoder(w).Encode(map[string]interface{}{"choices": []interface{}{map[string]interface{}{"message": map[string]string{"content": string(content)}, "finish_reason": "stop"}}})
 			}))
@@ -165,6 +187,12 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 			common.InitSlotTool(6, 16, time.Now().Unix()-32*6)
 			chain := common.GetChainBaseInfo()
 			b := &roundBackend{applied: make(chan types.Strategy, 2)}
+			if timingGame {
+				b.recent = json.RawMessage(`[{"slot":32,
+                    "blocks":[{"proposer_index":3,"canonical_at_observation":true,"node_receipt":{"since_slot_start_ms":10.5}}],
+                    "earnings":{"validators":[{"validator_index":3,"epoch":2,"estimated_current_epoch_consensus_net_gwei":"5"},{"validator_index":4,"epoch":2}]}
+                }]`)
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 			new(Instance).Run(ctx, types.LibraryParams{Attacker: roundAttacker{b: b, chain: chain}, MinValidatorIndex: 3, MaxValidatorIndex: 3}, nil)
@@ -249,6 +277,24 @@ func TestWindowBoundaries(t *testing.T) {
 		cancel()
 		if status := b.AIStatus(); status.State != tc.state || status.CompletedRounds != 0 {
 			t.Fatalf("unexpected window state %+v", status)
+		}
+	}
+}
+
+func TestTimingGameProtocolOptIns(t *testing.T) {
+	base := strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
+	for _, ms := range []bool{false, true} {
+		for _, rate := range []string{"0", "1234567"} {
+			t.Setenv("AI_ALLOW_MS_DELAY", strconv.FormatBool(ms))
+			t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", rate)
+			t.Setenv("AI_EL_MEV_CAP_MS", "4321")
+			prompt := systemPrompt()
+			note := strings.TrimPrefix(prompt, base)
+			if !strings.HasPrefix(prompt, base) || (!ms && rate == "0" && note != "") ||
+				strings.Contains(note, "delayWithMilliSecond:N") != ms || strings.Contains(note, "credited_el_mev_gwei") != (rate != "0") ||
+				strings.Contains(note, "1234567") || strings.Contains(note, "4321") {
+				t.Fatalf("unexpected protocol amendment %q", note)
+			}
 		}
 	}
 }

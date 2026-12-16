@@ -263,6 +263,120 @@ class Stage1(unittest.TestCase):
         self.assertEqual(result["late_vote_slots"]["count"], 2)
         self.assertEqual(result["late_vote_slots"]["max"], 1)
 
+    def test_timing_cli(self):
+        base = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1", "--run-id", "R1-C"]
+        for flags, expected in [
+            ([], ("false", 0, 2500)),
+            (["--allow-ms-delay", "--el-mev-rate", "1000", "--el-mev-cap-ms", "100"], ("true", 1000, 100)),
+        ]:
+            with (
+                patch.object(sys, "argv", base + flags),
+                patch.object(manage, "configure"),
+                patch.object(runner, "execute") as execute,
+            ):
+                runner.main()
+                plan = execute.call_args.args[0]
+            for v in range(16):
+                env = runner.overrides(plan, v, 160)
+                keys = ("AI_ALLOW_MS_DELAY", "AI_EL_MEV_RATE_GWEI_PER_MS", "AI_EL_MEV_CAP_MS")
+                if v in plan.bg:
+                    self.assertTrue(set(keys).isdisjoint(env))
+                else:
+                    self.assertEqual(tuple(env[k] for k in keys), expected)
+        for flags in (["--el-mev-rate", "-1"], ["--el-mev-rate", str(2**63)],
+                      ["--el-mev-cap-ms", "99"], ["--el-mev-cap-ms", "60001"]):
+            with patch.object(sys, "argv", base + flags), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    runner.main()
+
+    def timing_fixture(self):
+        run = fixture(self.root)
+        manifest = json.loads((run / "manifest.json").read_text())
+        manifest.update(allow_ms_delay=True, el_mev_rate=1000, el_mev_cap_ms=100)
+        runner.write(run / "manifest.json", manifest)
+        path = run / "settlement.json"
+        settlement = json.loads(path.read_text())
+        for epoch in settlement["epochs"]:
+            epoch["blocks"] = []
+        settlement["epochs"][0]["blocks"] = [
+            dict(slot=s, root=str(s), proposer_index=v) for s, v in [(192, 2), (193, 2), (194, 0)]
+        ]
+        settlement["epochs"][4]["blocks"] = [dict(slot=256, root="256", proposer_index=3)]
+        runner.write(path, settlement)
+        # The same observer's repeated windows must not change the median.
+        for v, slot, ms in [(2, 194, 90), (2, 195, 10), (3, 195, 11), (4, 195, -1)]:
+            slots = [entry(192, 2, ms), entry(193, 2, 999), entry(194, 0, 80)]
+            block = slots[0]["blocks"][0]
+            block["canonical_at_observation"] = False
+            slots[0]["blocks"].append(dict(block, root="fork", canonical_at_observation=True))
+            obs = dict(validator_index=v, current_slot=slot, recent_slots=slots)
+            folder = run / "observations" / str(v)
+            folder.mkdir(exist_ok=True)
+            (folder / f"{slot}.json.gz").write_bytes(gzip.compress(json.dumps(obs).encode()))
+        return run
+
+    def test_finalized_income(self):
+        run = self.timing_fixture()
+        raw = (run / "settlement.json").read_bytes()
+        report = analysis.analyze(run, (1000, 1))
+        self.assertEqual(raw, (run / "settlement.json").read_bytes())
+        rows = {(r["epoch"], r["validator_index"]): r for r in report["settlement"]}
+        self.assertEqual(rows[12, 2]["cl_settled_gwei"], 10)
+        self.assertEqual(rows[12, 2]["el_mev_gwei"], 111000)
+        self.assertEqual(rows[12, 2]["settled_gwei"], 111010)
+        self.assertEqual(rows[12, 0]["el_mev_gwei"], 80000)
+        self.assertEqual(rows[13, 2]["settled_gwei"], 10)
+        self.assertEqual(rows[16, 3]["missing_receipt_slots"], [256])
+        self.assertIsNone(rows[16, 3]["el_mev_gwei"])
+        self.assertIsNone(rows[16, 3]["settled_gwei"])
+        self.assertEqual(rows[16, 3]["cl_settled_gwei"], 10)
+        baseline, change = report["execution"][:2]
+        self.assertEqual((baseline["cl_settled_gwei"], baseline["el_mev_gwei"]), (560, 111000))
+        self.assertEqual(baseline["net"], 111560)
+        self.assertEqual(baseline["average"], 111560 / 56)
+        self.assertEqual(report["brief"][0]["average"], 111560 / 14)
+        self.assertEqual(change["settled"], 55)
+        self.assertIsNone(change["average"])
+        for enabled, late, changed in [(True, 1, 1), (False, 0, 2)]:
+            log = run / "rounds/2.jsonl"
+            rounds = [record(str(n), 258 + n, 261 + n, [], f"delayWithMilliSecond:{n}") for n in (0, 1)]
+            log.write_text("".join(json.dumps(r) + "\n" for r in rounds))
+            manifest = dict(report["manifest"], allow_ms_delay=enabled, el_mev_rate=0)
+            runner.write(run / "manifest.json", manifest)
+            with patch.object(analysis, "snapshots", side_effect=AssertionError):
+                pure = analysis.analyze(run, (1000, 1))
+            self.assertNotIn("settlement", pure)
+            self.assertEqual(pure["execution"][0]["average"], 10)
+            self.assertEqual(pure["results"][1]["late"], late)
+            self.assertEqual(pure["results"][1]["nondefault"], changed)
+
+    def test_timing_workbooks(self):
+        templates = Path.home() / "Downloads"
+        if not (templates / "第一阶段实验方案.xlsx").exists():
+            self.skipTest("requires the two original Excel specifications")
+        run = self.timing_fixture()
+        out = self.root / "out"
+        argv = ["stage1_analyze.py", "analyze", str(run), "--late-block-ms", "1000",
+                "--late-vote-slots", "1", "--out-dir", str(out)]
+        with patch.object(sys, "argv", argv):
+            analysis.main()
+        self.assertIn("|基线|560|111000|111560|", (out / "summary.md").read_text())
+        data = json.loads((out / "summary.json").read_text())
+        self.assertEqual(data["runs"][0]["settlement"][2]["settled_gwei"], 111010)
+        for name, number in [("stage1.xlsx", 7), ("R1-B2-brief.xlsx", 2)]:
+            with zipfile.ZipFile(out / name) as z:
+                sheet = ET.fromstring(z.read(f"xl/worksheets/sheet{number}.xml"))
+                cells = {c.get("r"): c.findtext("{*}v") for c in sheet.iterfind(".//{*}c")}
+                self.assertEqual([cells[k + "1"] for k in "FGH"], ["cl_settled_gwei", "el_mev_gwei", "settled_gwei"])
+                self.assertEqual([cells[k + "4"] for k in "FGH"], ["10", "111000", "111010"])
+            try:
+                import openpyxl
+            except ImportError:
+                continue
+            book = openpyxl.load_workbook(out / name, data_only=True)
+            self.assertEqual(book["收益明细"]["H4"].value, 111010)
+            book.close()
+
     def test_execution_and_phasing(self):
         r = analysis.analyze(fixture(self.root), (1000, 1))
         baseline, change = r["results"][:2]
@@ -600,6 +714,7 @@ class Stage1(unittest.TestCase):
 
     def test_execute_with_mock_clients(self):
         args = settings("H2")
+        args.allow_ms_delay, args.el_mev_rate, args.el_mev_cap_ms = True, 1000, 1700
         args.root = self.root
         args.post_settle_epochs = 4
         (self.root / "bin").mkdir()
@@ -650,6 +765,8 @@ class Stage1(unittest.TestCase):
             self.assertEqual(len(posted), 2)
             run = self.root / "stage1-runs" / args.run_id
             manifest = json.loads((run / "manifest.json").read_text())
+            self.assertTrue(manifest["allow_ms_delay"])
+            self.assertEqual((manifest["el_mev_rate"], manifest["el_mev_cap_ms"]), (1000, 1700))
             self.assertEqual(manifest["status"], "completed")
             self.assertEqual(len(manifest["system_prompt_sha256"]), 14)
             self.assertEqual(len(list((run / "rounds").glob("*.jsonl"))), 14)
