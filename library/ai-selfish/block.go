@@ -32,38 +32,55 @@ func systemPrompt() string {
 		prompt += "\n- 本轮 available_actions 已启用 delayWithMilliSecond:N，可在列出的 Hook 相对等待 N 毫秒，覆盖默认动作说明。"
 	}
 	if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
-		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 el_mev_gwei 之和）。"
+		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 local_receipts.el_mev 之和）。"
 	}
 	return prompt
 }
 
 // Field order determines the shared byte prefix in the user message.
 type decisionInput struct {
-	SchemaVersion string                 `json:"schema_version"`
-	RewardView    string                 `json:"reward_view"`
-	ExecutionMode string                 `json:"execution_mode"`
-	MemoryScope   string                 `json:"memory_scope"`
-	Network       json.RawMessage        `json:"network"`
-	Available     map[string]interface{} `json:"available_actions"`
+	SchemaVersion string          `json:"schema_version"`
+	RewardView    string          `json:"reward_view"`
+	ExecutionMode string          `json:"execution_mode"`
+	MemoryScope   string          `json:"memory_scope"`
+	Network       json.RawMessage `json:"network"`
+	ActionRules   map[string]any  `json:"action_rules"`
+
+	Finalized         json.RawMessage `json:"finalized_attestation_rewards,omitempty"`
+	PrevEpochEarnings *epochTable     `json:"prev_epoch_earnings,omitempty"`
+	PrevEpochBlocks   []modelSlot     `json:"prev_epoch_blocks"`
+	CurEpochBlocks    []modelSlot     `json:"cur_epoch_blocks"`
+
+	OlderBlocks   []modelSlot            `json:"older_blocks,omitempty"`
+	EpochEarnings []epochTable           `json:"epoch_earnings"`
+	SelfFinalized json.RawMessage        `json:"self_finalized_attestation_rewards,omitempty"`
+	LocalReceipts receiptTable           `json:"local_receipts"`
+	SelfBehavior  [][]any                `json:"self_behavior,omitempty"`
 	Self          int                    `json:"self_validator_index"`
 	Level         int                    `json:"strategy_level"`
-
-	Finalized     json.RawMessage `json:"finalized_attestation_rewards"`
-	EpochEarnings []epochTable    `json:"epoch_earnings"`
-
-	Recent  json.RawMessage `json:"recent_slots"`
-	History []pastDecision  `json:"decision_history"`
-
-	DataQuality coverage               `json:"data_quality"`
-	SelfDuties  types.AISchedule       `json:"self_duties"`
-	TargetDuty  types.AIDuty           `json:"target_duty"`
-	Current     int64                  `json:"current_slot"`
-	Target      int64                  `json:"target_slot"`
-	RequestID   string                 `json:"request_id"`
-	Timing      map[string]interface{} `json:"timing"`
+	History       [][]any                `json:"decision_history,omitempty"`
+	Available     map[string]any         `json:"available_actions"`
+	DataQuality   coverage               `json:"data_quality"`
+	SelfDuties    types.AISchedule       `json:"self_duties"`
+	TargetDuty    types.AIDuty           `json:"target_duty"`
+	Current       int64                  `json:"current_slot"`
+	Target        int64                  `json:"target_slot"`
+	RequestID     string                 `json:"request_id"`
+	Timing        map[string]interface{} `json:"timing"`
 
 	KnownRoots map[int64]string `json:"-"`
 	MaxDelay   int64            `json:"-"`
+}
+
+func (input decisionInput) messages() (string, []byte, error) {
+	system := systemPrompt()
+	if input.RewardView == "self_only" {
+		system += "\n- reward_view=self_only：本轮仅提供自身收益。"
+	}
+	input.ActionRules = actionCatalog(input.MaxDelay)
+	input.Available = dutyCatalog(input.KnownRoots, input.TargetDuty)
+	data, err := json.Marshal(input)
+	return system, data, err
 }
 
 var hookActions = map[string][]string{
@@ -91,22 +108,31 @@ func allowedHooks(ms bool) map[string][]string {
 	return hooks
 }
 
-func actionCatalog(maxDelay int64, roots map[int64]string) map[string]interface{} {
-	slots := slices.Sorted(maps.Keys(roots))
-	if slots == nil {
-		slots = []int64{}
-	}
+func actionCatalog(maxDelay int64) map[string]any {
 	ms := allowMSDelay()
 	catalog := map[string]interface{}{
-		"hooks":               allowedHooks(ms),
-		"delayWithSecond":     map[string]interface{}{"parameter": "N: integer seconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay},
-		"root_selectors":      map[string]interface{}{"parameter": "S: observed canonical absolute block slot from observed_slots; executor resolves by slot again, never an arbitrary root", "observed_slots": slots, "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
-		"unsupported_actions": []string{"rePackAttestation"},
+		"hooks":           allowedHooks(ms),
+		"delayWithSecond": map[string]interface{}{"parameter": "N: integer seconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay},
+		"root_selectors":  map[string]interface{}{"parameter": "S: observed canonical absolute slot, resolved again at execution", "checkpoint_note": "modifyAttestSource/Target changes root only, not epoch"},
 	}
 	if ms {
 		catalog["delayWithMilliSecond"] = map[string]interface{}{"parameter": "N: integer milliseconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay * 1000}
 	}
 	return catalog
+}
+
+func dutyCatalog(roots map[int64]string, duty types.AIDuty) map[string]any {
+	hooks := map[string]bool{}
+	for hook := range hookActions {
+		if strings.HasPrefix(hook, "Attest") && hasRole(duty.Roles, "attester") || strings.HasPrefix(hook, "Block") && hasRole(duty.Roles, "proposer") {
+			hooks[hook] = true
+		}
+	}
+	slots := slices.Sorted(maps.Keys(roots))
+	if slots == nil {
+		slots = []int64{}
+	}
+	return map[string]any{"hooks": hooks, "root_selectors": map[string]any{"observed_slots": slots}}
 }
 
 func parseStrategy(content string, input decisionInput) (types.Strategy, error) {

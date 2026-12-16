@@ -72,10 +72,10 @@ func TestSelfishAIRoundsUseOwnPromptAndContinue(t *testing.T) {
 			t.Error("invalid input")
 			return
 		}
-		if input.SchemaVersion != "4.0" || input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
+		if input.SchemaVersion != "5.0" || input.RewardView != "all" || request.Messages[0].Content != systemPrompt() {
 			t.Error("independent policy and protocol were not sent to the model")
 		}
-		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.Recent) == 0 {
+		if input.Self != 3 || input.Current < 32 || input.Target <= input.Current || input.Available == nil || len(input.CurEpochBlocks) == 0 {
 			t.Error("wrong single-slot input")
 		}
 		if input.TargetDuty.Slot != input.Target || len(input.TargetDuty.Roles) == 0 || input.Timing == nil {
@@ -159,8 +159,8 @@ func TestBoundedDryRunDoesNotInstallOrRetryPastLimit(t *testing.T) {
 				}
 				actions := map[string]string{}
 				if timingGame {
-					if in.Available["delayWithMilliSecond"] == nil || !strings.Contains(wire.Messages[0].Content, "delayWithMilliSecond:N") ||
-						!strings.Contains(string(in.Network), "el_mev_semantics") || len(in.EpochEarnings) != 1 || len(in.EpochEarnings[0].Rows) != 1 || in.EpochEarnings[0].Rows[0][9] != "11005" {
+					if in.ActionRules["delayWithMilliSecond"] == nil || !strings.Contains(wire.Messages[0].Content, "delayWithMilliSecond:N") ||
+						!strings.Contains(string(in.Network), "el_mev_semantics") || len(in.EpochEarnings) != 1 || len(in.EpochEarnings[0].Rows) != 1 || in.EpochEarnings[0].Rows[0][9] != float64(11005) {
 						t.Errorf("unexpected timing game input: %s", wire.Messages[1].Content)
 					}
 					actions["BlockBeforeBroadCast"] = "delayWithMilliSecond:300"
@@ -293,7 +293,7 @@ func TestTimingGameProtocolOptIns(t *testing.T) {
 			prompt := systemPrompt()
 			note := strings.TrimPrefix(prompt, base)
 			if !strings.HasPrefix(prompt, base) || (!ms && rate == "0" && note != "") ||
-				strings.Contains(note, "delayWithMilliSecond:N") != ms || strings.Contains(note, "el_mev_gwei") != (rate != "0") ||
+				strings.Contains(note, "delayWithMilliSecond:N") != ms || strings.Contains(note, "local_receipts.el_mev") != (rate != "0") ||
 				strings.Contains(note, "1234567") || strings.Contains(note, "4321") {
 				t.Fatalf("unexpected protocol amendment %q", note)
 			}

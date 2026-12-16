@@ -39,14 +39,39 @@ def snapshots(run):
 
 def measurements(slots):
     """Key votes by original signed data and member, independent of aggregation."""
+    receipts = None
+    cutoff = None
+    # Accept both an archived decision and the original disk slot list.
+    if isinstance(slots, dict):
+        snapshot = slots
+        cutoff = snapshot.get("current_slot")
+        if "recent_slots" in snapshot:
+            slots = snapshot["recent_slots"]
+        else:
+            slots = (
+                entry
+                for group in ("older_blocks", "prev_epoch_blocks", "cur_epoch_blocks")
+                for entry in snapshot.get(group, [])
+            )
+            receipts = {
+                (int(slot), block_id): ms
+                for slot, block_id, ms, *_ in snapshot["local_receipts"]["rows"]
+            }
     blocks, votes = {}, {}
     for entry in slots:
         s = int(entry["slot"])
+        if cutoff is not None and s > cutoff:
+            continue
         for b in entry.get("blocks") or []:
-            ms = b.get("receipt_ms", (b.get("node_receipt") or {}).get("since_slot_start_ms"))
+            if receipts is not None:
+                block_id = b["id"]
+                ms = receipts.get((s, block_id))
+            else:
+                block_id = b.get("root")
+                ms = b.get("receipt_ms", (b.get("node_receipt") or {}).get("since_slot_start_ms"))
             proposer = b.get("proposer", b.get("proposer_index"))
             if ms is not None and proposer is not None:
-                blocks[s, int(proposer), b["root"]] = float(ms)
+                blocks[s, int(proposer), block_id] = float(ms)
             for vote in b.get("votes") or []:
                 if isinstance(vote, dict):
                     slot = vote.get("vote_slot")
@@ -99,8 +124,7 @@ def calibrate(run):
 
 def signals(snapshot, start, bg, thresholds):
     result = {}
-    slots = [s for s in snapshot["recent_slots"] if s["slot"] <= snapshot["current_slot"]]
-    for role, samples, limit in zip(ROLES, measurements(slots), thresholds):
+    for role, samples, limit in zip(ROLES, measurements(snapshot), thresholds):
         for (slot, v, identity), value in samples.items():
             if v in bg and value > limit and 32 <= slot - start <= 255:
                 event = f"{role}:{v}:{slot}:{identity}"

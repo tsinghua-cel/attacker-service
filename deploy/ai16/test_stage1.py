@@ -294,7 +294,7 @@ class Stage1(unittest.TestCase):
             args = settings(scenario)
             args.el_mev_rate, args.allow_ms_delay = 1000, True
             keys = {runner.overrides(args, v, 160)["AI_PROMPT_CACHE_KEY"] for v in range(2, 16)}
-            self.assertEqual(keys, {f"ai-selfish-v4-{view}-mev1000-ms1"})
+            self.assertEqual(keys, {f"ai-selfish-v5-{view}-mev1000-ms1"})
             self.assertNotIn("AI_PROMPT_CACHE_KEY", runner.overrides(args, 0, 160))
         for override in ("experiment", ""):
             argv = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1",
@@ -342,6 +342,46 @@ class Stage1(unittest.TestCase):
         for value in ("prompt_tokens 4000", "cached_tokens 2000", "completion_tokens 100", "cache_hit_rate 50.00%"):
             self.assertIn(value, summary)
         self.assertIsNone(analysis.usage_totals([{"prompt_tokens": 0}])["usage"]["cache_hit_rate"])
+
+    def test_v5_archive_measurements(self):
+        run = fixture(self.root)
+        vote = [254, 0, [0, 1], "254", "14:0x12345678", "15:240"]
+        snapshot = dict(
+            schema_version="5.0",
+            older_blocks=[{"slot": 239, "blocks": [{"id": "239", "proposer": 0}]}],
+            prev_epoch_blocks=[{"slot": 255, "blocks": [{"id": "255", "proposer": 1, "votes": [vote]}]}],
+            cur_epoch_blocks=[
+                {"slot": 256, "blocks": [
+                    {"id": "256", "proposer": 0, "votes": [vote]},
+                    {"id": "256#a", "proposer": 1, "votes": [[254, 0, [1], "254#a", None, None]]},
+                ]},
+                {"slot": 257, "blocks": [{"id": "257", "proposer": 0, "votes": None}]},
+                {"slot": 259, "blocks": [{"id": "259", "proposer": 0, "votes": [[256, 0, [0], "256", None, None]]}]},
+            ],
+            local_receipts={
+                "columns": ["slot", "id", "ms", "src", "el_mev"],
+                "rows": [[239, "239", 20, "g", "20"], [255, "255", 30, "b", "30"],
+                         [256, "256#a", 1800.1, "g", "0"], [256, "256", 1100, "g", "1100"],
+                         [257, "257", None, None, None], [259, "259", 2000, "g", "2000"]],
+            },
+        )
+        arrivals, votes = analysis.measurements(dict(snapshot, current_slot=258))
+        self.assertEqual(arrivals, {(239, 0, "239"): 20, (255, 1, "255"): 30,
+                                    (256, 0, "256"): 1100, (256, 1, "256#a"): 1800.1})
+        self.assertEqual(sorted(votes.values()), [1, 1, 2])
+        path = run / "rounds/2.jsonl"
+        records = list(analysis.lines(path))
+        for r in records:
+            del r["input"]["recent_slots"]
+            r["input"].update(snapshot)
+        path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        manifest = json.loads((run / "manifest.json").read_text())
+        decisions, exposure, _, _ = analysis.decisions(run, manifest, (1000, 1))
+        self.assertEqual(decisions[0]["late_event_ids"], [])
+        self.assertEqual(len(decisions[1]["late_event_ids"]), 3)
+        self.assertEqual(exposure[2]["proposer:1:256:256#a"]["value"], 1800.1)
+        self.assertEqual(exposure[2]["proposer:0:259:259"]["first_input_slot"], 260)
+        self.assertTrue(any(e["role"] == "attester" and e["value"] == 3 for e in exposure[2].values()))
 
     def timing_fixture(self):
         run = fixture(self.root)

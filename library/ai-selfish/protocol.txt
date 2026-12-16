@@ -1,11 +1,12 @@
-调用方约定（schema_version=4.0）：
-- recent_slots 从旧到新。blocks 可含分叉，root/parent 是窗口内唯一的哈希前缀，proposer 为编号，canon 表示观察时位于本地链头祖先链。receipt_ms 是节点收到区块相对 slot 开始的毫秒数，receipt_src 为来源，sync 为签名位置数/总位置数（非人数）。
-- votes 按 network.vote_format 排列：[投票 slot, 委员会编号, 验证者编号数组, head, source, target, 可选缺失原因]。source/target 为 epoch:根前缀。同块同票合并去重。[] 表示无票，null 表示未知。
-- epoch_earnings 从旧到新，每个 epoch 只取窗口内最后一次实际采样，as_of_slot 为采样链头。rows 按 columns 排列，v 为编号，bal 为余额，duty_slot 为投票职责，notes 按编号说明缺失。金额为十进制 gwei 字符串。
-- duty_state：inc=included_all_flags，pend=pending_inclusion_or_missing，due=due_now，nd=not_due，unk=unknown。flags 三位 S/T/H 分别表示 source/target/head 已包含，- 表示未包含。nd 或 pend 不证明漏投。
-- prop/sync 为该 epoch 已记账的出块/同步累计，att_prov 为参与标记冻结时的临时投票净估计，未实际结算。est 为以上之和，不能跨快照求和或跨 epoch 直接作差。finalized_attestation_rewards 仅含独立已终局投票奖惩，available=false 表示未知。
-- data_quality 统计原始窗口覆盖，缺失不等于零、迟到或未履职。self_behavior 中 strategy_installed 仅表示安装，hook_started/hook_returned 表示进入/返回动作（command 0 正常继续，1 继续，2 终止提交，8 更新数据），不证明广播或收录。
-- decision_history 仅含 memory_scope 内的决策。feedback 的 state、hooks（返回次数）、votes/blocks（canonical 收录/出块次数）不能证明收益归因，零计数不证明失败。execution_mode=dry_run 仅校验，不安装。
-- timing 区分观察、请求、链上时钟、目标开始和截止时间。current_slot 为观察截止，self_duties 为自身职责，target_duty 为本轮选定职责。只决定 target_slot，可能不紧接 current_slot；过期输出丢弃。
-- available_actions 覆盖默认目录，只允许列出的 Hook 和动作。root_selectors.observed_slots 是可选 canonical 绝对 slot 整数列表，S 只能取其中整数。禁止 rePackAttestation。actions:{} 完整替换目标 slot 旧动作。
+调用方约定（schema_version=5.0）：
+- recent_slots 拆为 older_blocks（更早）、prev_epoch_blocks（上一 epoch）、cur_epoch_blocks（当前 epoch），合计最近最多 32 个 slot，各段升序。blocks 中 id 为 slot 字符串，竞争块加 #a、#b 等，窗口外引用用唯一哈希前缀。parent 为父块 ID，proposer 为编号，canon 表示观察时位于本地链头祖先链，sync 为签名位置数/总位置数。
+- votes 按 network.legend.votes 排列，head 为区块 ID，source/target 为 epoch:ID。同块同票合并去重，[] 表示无票，null 表示未知。
+- local_receipts 按 columns 读 rows，用 slot 和 id 对应区块。ms 相对 slot 开始，g=gossip，b=block_processing，null 未知。data_quality 统计原始覆盖，缺失不等于迟到或未履职。
+- prev_epoch_earnings 单列时为上一 epoch，其余见 epoch_earnings。各 epoch 仅保留窗口内最后一次采样，as_of_slot 为采样链头。rows 列见 network.legend.epoch_earnings，v 为编号，bal 为余额，duty_slot 为投票职责，notes 按编号说明缺失。金额为整数 gwei，也可用十进制字符串表示。
+- duty_state：inc=included_all_flags，pend=pending_inclusion_or_missing，due=due_now，nd=not_due，unk=unknown。flags 三位 S/T/H 表示 source/target/head 已包含，- 表示未包含。nd 或 pend 不证明漏投。
+- prop/sync 为该 epoch 已记账的出块/同步累计，att_prov 为参与标记冻结时的临时投票净估计。est 为以上之和，不能跨快照求和或跨 epoch 直接作差。finalized_attestation_rewards（仅自身时为 self_finalized_attestation_rewards）按 columns 列出独立已终局投票奖惩，available=false 表示未知。
+- self_behavior 为 [slot,事件,uid前缀,Hook,动作,命令,耗时ms]。strategy_installed 仅表示安装，hook_started/hook_returned 表示进入/返回动作（0 正常继续，1 继续，2 终止提交，8 更新数据），不证明广播或收录。
+- decision_history 为 [uid前缀,目标slot,角色(A投票/P出块),动作,决策状态,反馈状态,Hook返回次数,canonical投票收录次数,canonical出块次数,可选错误]。obs 表示观察中，out 表示已出窗口。零计数不证明失败，不能推断收益归因。dry_run 仅校验，不安装。
+- timing 区分观察、请求、链上时钟、目标开始和截止时间。current_slot 为观察截止，self_duties 为自身职责，target_duty 为本轮职责。只决定 target_slot，可能不紧接 current_slot，过期输出丢弃。
+- action_rules 覆盖默认目录，列出全部 Hook 对应动作、延迟范围和选根规则。本轮仅可用 available_actions.hooks 列为 true 的 Hook，S 只能取 available_actions.root_selectors.observed_slots 中的 canonical 绝对 slot 整数。禁止 rePackAttestation。actions:{} 完整替换目标 slot 旧动作。
 - 只返回规定的 uid、slots、validator 三个字段，无 category、分析、Markdown 或说明。

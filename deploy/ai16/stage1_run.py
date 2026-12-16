@@ -237,7 +237,7 @@ def overrides(args, validator, start):
         rate = getattr(args, "el_mev_rate", 0)
         key = getattr(args, "prompt_cache_key", None)
         if key is None:
-            key = f"ai-selfish-v4-{env['AI_REWARD_VIEW']}-mev{rate}-ms{int(ms)}"
+            key = f"ai-selfish-v5-{env['AI_REWARD_VIEW']}-mev{rate}-ms{int(ms)}"
         env.update(
             AI_PROMPT_CACHE_KEY=key,
             AI_ALLOW_MS_DELAY=str(ms).lower(),

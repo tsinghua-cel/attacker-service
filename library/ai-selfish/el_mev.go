@@ -37,9 +37,7 @@ func includeMEVRules(rules map[string]interface{}) {
 			})
 		}
 	}
-	delete(rules, "execution_fees_gwei")
-	rules["estimate_scope"] = "consensus proposer and sync credits plus provisional current-epoch attestation net and simulated execution-layer fees/MEV"
-	rules["el_mev_semantics"] = "el_mev sums known canonical el_mev_gwei in this window by epoch and proposer; orphans earn 0. Income depends on timing and network conditions; no fixed formula is assumed."
+	rules["el_mev_semantics"] = "el_mev sums known canonical local_receipts.el_mev in this window by epoch and proposer; orphans earn 0. Income depends on timing and network conditions; no fixed formula is assumed."
 }
 
 // Use the original receipt, before rounding to one decimal for display.

@@ -145,7 +145,14 @@ def verify(manifest):
                 failures.append('invalid target duty')
             if q['window_slots'] != 32 or q['earnings_slots'] != 32:
                 failures.append('incomplete earnings history')
-            if previous_uid and not any(d['uid'] == previous_uid for d in inp['decision_history']):
+            history = inp.get('decision_history', [])
+            if inp.get('schema_version') == '5.0':
+                has_previous = any(d[0] == previous_uid[:8] for d in history) if previous_uid else False
+                feedback = [dict(zip(('state', 'hooks', 'votes', 'blocks'), d[5:9])) for d in history]
+            else:
+                has_previous = any(d['uid'] == previous_uid for d in history)
+                feedback = [d['feedback'] for d in history]
+            if previous_uid and not has_previous:
                 failures.append('previous decision missing')
             if target - inp['timing']['wall_clock_slot'] != 3:
                 failures.append('wrong lead')
@@ -180,9 +187,10 @@ def verify(manifest):
             previous_uid = uid
             latencies.append(a['elapsed_ms'])
             details.append(dict(uid=uid, target=target, roles=duty['roles'], state=state,
-                                coverage=q, actions=action_summary, history_entries=len(inp['decision_history']),
-                                feedback=[d['feedback'] for d in inp['decision_history']],
-                                finalized_rewards_available=(inp.get('finalized_attestation_rewards') or {}).get('available'),
+                                coverage=q, actions=action_summary, history_entries=len(history),
+                                feedback=feedback,
+                                finalized_rewards_available=(inp.get('finalized_attestation_rewards') or
+                                                             inp.get('self_finalized_attestation_rewards') or {}).get('available'),
                                 elapsed_ms=a['elapsed_ms'], observed_outcome=outcomes.get(uid), errors=failures))
             errors.extend(failures)
         results.append(dict(node=i, passed=not errors, errors=errors, rounds=details))

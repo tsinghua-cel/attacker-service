@@ -32,7 +32,7 @@ func TestDutySchedulingAndActionScope(t *testing.T) {
 	if _, err := parseStrategy(testResponse(map[string]string{"AttestBeforeSign": "delayWithSecond:1"}), in); err != nil {
 		t.Fatal(err)
 	}
-	cat := dutyCatalog(12, nil, duty)["hooks"].(map[string][]string)
+	cat := dutyCatalog(nil, duty)["hooks"].(map[string]bool)
 	if _, ok := cat["BlockBeforeSign"]; ok {
 		t.Fatal("advertised proposer action to attester-only target")
 	}
@@ -50,7 +50,7 @@ func TestDutySchedulingAndActionScope(t *testing.T) {
 func TestCompactInputKeepsMissingValuesAndSeparatesEarnings(t *testing.T) {
 	obs := observationInput{Network: json.RawMessage(`{"reward_rules":{"constants":{"BASE_REWARD_FACTOR":"64","GOSSIP_MAX_SIZE":"100"}}}`), Recent: json.RawMessage(`[{"slot":1,"blocks":[{"node_receipt":null,"sync_aggregate":{"available":true,"signed_positions":1,"total_positions":4}}],"earnings":null,"self_behavior":[]},{"slot":2,"blocks":[{"node_receipt":{"since_slot_start_ms":10}}],"self_behavior":[],"earnings":{"validators":[{"validator_index":3,"epoch":0,"balance_gwei":"32000000000","credited_current_epoch":{"proposer_gwei":"100","sync_committee_net_gwei":"-5"},"attestation_estimate":{"net_gwei":"-20","components":{"source":{"included":false}}},"estimated_current_epoch_consensus_net_gwei":"75","attestation_duty_state":"not_due"}]}}]`)}
 	in, err := compactObservation(obs, "all", 3, nil)
-	n, r, q := in.Network, in.Recent, in.DataQuality
+	n, r, q := in.Network, fixtureJSON(t, in.CurEpochBlocks), in.DataQuality
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,10 +63,10 @@ func TestCompactInputKeepsMissingValuesAndSeparatesEarnings(t *testing.T) {
 	if len(constants) != 1 {
 		t.Fatal("unrelated constants retained")
 	}
-	if strings.Contains(string(r), `"earnings"`) || !strings.Contains(string(r), `"receipt_ms":null`) || !strings.Contains(string(r), `"sync":"1/4"`) {
+	if strings.Contains(string(r), `"earnings"`) || in.LocalReceipts.Rows[0][2] != nil || !strings.Contains(string(r), `"sync":"1/4"`) {
 		t.Fatal(string(r))
 	}
-	if len(in.EpochEarnings) != 1 || string(fixtureJSON(t, in.EpochEarnings[0].Rows)) != `[[3,"32000000000",null,"nd",null,"100","-5","-20","75"]]` {
+	if len(in.EpochEarnings) != 1 || string(fixtureJSON(t, in.EpochEarnings[0].Rows)) != `[[3,32000000000,null,"nd",null,100,-5,-20,75]]` {
 		t.Fatal(string(fixtureJSON(t, in.EpochEarnings)))
 	}
 }
@@ -79,13 +79,13 @@ func TestFeedbackDoesNotAttributeDryRunOrInferFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	feedback := decisionFeedback(history, slots, 3, 21)
-	if feedback[0].Feedback["state"] != "not_executed_dry_run" || feedback[0].Feedback["votes"] != 1 {
+	if feedback[0][5] != "not_executed_dry_run" || feedback[0][7] != 1 {
 		t.Fatal("dry-run conflated with execution")
 	}
-	if feedback[1].Feedback["state"] != "target_not_reached" {
+	if feedback[1][5] != "target_not_reached" {
 		t.Fatal("future target treated as failed")
 	}
-	if history[0].Feedback != nil {
+	if history[0].UID != "a" || !history[0].DryRun {
 		t.Fatal("mutated original decision history")
 	}
 }
@@ -143,7 +143,7 @@ func TestSelfRewards(t *testing.T) {
 	obs := observationInput{Network: json.RawMessage(`{}`), Recent: raw, Finalized: final}
 	in, err := compactObservation(obs, "self_only", 0, nil)
 	data := string(fixtureJSON(t, in))
-	if err != nil || in.DataQuality.EarningsSlots != 1 || strings.Contains(data, "secret") || !strings.Contains(data, `"rows":[[0,"12"`) || !strings.Contains(data, `"net_gwei":"15"`) {
+	if err != nil || in.DataQuality.EarningsSlots != 1 || strings.Contains(data, "secret") || !strings.Contains(data, `"rows":[[0,12`) || !strings.Contains(data, `"rows":[[0,null,null,null,null,15]]`) {
 		t.Fatal(data, err)
 	}
 	if !strings.Contains(string(raw), "secret") || !strings.Contains(string(final), "secret") {
@@ -182,19 +182,19 @@ func TestMEVObservation(t *testing.T) {
 	for _, rate := range []string{"", "0", "-5", "bad"} {
 		t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", rate)
 		in, err := compactObservation(obs, "all", 3, nil)
-		n, r := in.Network, in.Recent
-		if err != nil || strings.Contains(string(fixtureJSON(t, in)), "el_mev") || !strings.Contains(string(fixtureJSON(t, in.EpochEarnings)), `"8"]`) {
+		n, r := in.Network, fixtureJSON(t, in.CurEpochBlocks)
+		if err != nil || strings.Contains(string(fixtureJSON(t, in)), "el_mev") || !strings.Contains(string(fixtureJSON(t, in.PrevEpochEarnings)), `,8]`) {
 			t.Fatal(rate, string(n), string(r), err)
 		}
 	}
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
 	t.Setenv("AI_EL_MEV_CAP_MS", "")
 	in, err := compactObservation(obs, "all", 3, nil)
-	n, r := in.Network, in.Recent
+	n := in.Network
 	if err != nil || string(obs.Recent) != recent || string(obs.Network) != network {
 		t.Fatal("changed source", err)
 	}
-	for _, want := range []string{`"excludes":["costs"]`, `"excluded_or_unavailable":["other"]`, `"el_mev_semantics"`, "no fixed formula is assumed", "el_mev_gwei"} {
+	for _, want := range []string{`"excludes":["costs"]`, `"excluded_or_unavailable":["other"]`, `"el_mev_semantics"`, "no fixed formula is assumed", "local_receipts.el_mev"} {
 		if !strings.Contains(string(n), want) {
 			t.Fatal(string(n))
 		}
@@ -204,32 +204,24 @@ func TestMEVObservation(t *testing.T) {
 			t.Fatal(string(n))
 		}
 	}
-	var slots []struct {
-		Blocks []map[string]interface{}
-	}
-	if err := json.Unmarshal(r, &slots); err != nil {
-		t.Fatal(err)
-	}
-	for i, values := range [][]interface{}{{"2000"}, {"0", "123000"}, {"2500000"}, {nil, nil, nil, "0", nil}} {
-		for j, want := range values {
-			if val, ok := slots[i].Blocks[j]["el_mev_gwei"]; !ok || val != want {
-				t.Fatal(i, j, val)
-			}
+	for i, want := range []any{"2000", "123000", "0", "2500000", nil, nil, nil, "0", nil} {
+		if val := in.LocalReceipts.Rows[i][4]; val != want {
+			t.Fatal(i, val)
 		}
 	}
 	if len(in.EpochEarnings) != 2 || in.EpochEarnings[0].AsOf != 15 || in.EpochEarnings[1].AsOf != 16 {
 		t.Fatal(in.EpochEarnings)
 	}
 	for i, want := range []string{
-		`[[3,null,null,"unk",null,"9",null,null,"125000","125008"],[4,null,null,"unk",null,null,null,null,"2500000",null]]`,
-		`[[3,null,null,"unk",null,null,null,null,"0","-1"]]`,
+		`[[3,null,null,"unk",null,9,null,null,125000,125008],[4,null,null,"unk",null,null,null,null,2500000,null]]`,
+		`[[3,null,null,"unk",null,null,null,null,0,-1]]`,
 	} {
 		if got := string(fixtureJSON(t, in.EpochEarnings[i].Rows)); got != want {
 			t.Fatal(got)
 		}
 	}
 	self, err := compactObservation(obs, "self_only", 3, nil)
-	if err != nil || len(self.EpochEarnings[0].Rows) != 1 || self.EpochEarnings[0].Rows[0][8] != "125000" {
+	if err != nil || len(self.EpochEarnings[0].Rows) != 1 || self.EpochEarnings[0].Rows[0][8] != int64(125000) {
 		t.Fatal(self.EpochEarnings, err)
 	}
 }

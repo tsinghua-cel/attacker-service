@@ -55,7 +55,7 @@ func TestSingleSlotContract(t *testing.T) {
 func TestMillisecondHooksAndExecutor(t *testing.T) {
 	t.Setenv("AI_ALLOW_MS_DELAY", "true")
 	in := testInput()
-	catalog := actionCatalog(in.MaxDelay, nil)
+	catalog := actionCatalog(in.MaxDelay)
 	limits := catalog["delayWithMilliSecond"].(map[string]interface{})
 	if limits["min"] != 0 || limits["max"] != int64(12000) || limits["parameter"] != "N: integer milliseconds, relative wait at hook; waits across hooks accumulate" {
 		t.Fatal(limits)
@@ -63,8 +63,9 @@ func TestMillisecondHooksAndExecutor(t *testing.T) {
 	actions := map[string]string{}
 	for _, role := range []string{"attester", "proposer"} {
 		in.TargetDuty.Roles = []string{role}
-		hooks := dutyCatalog(in.MaxDelay, nil, in.TargetDuty)["hooks"].(map[string][]string)
-		for hook, available := range hooks {
+		hooks := dutyCatalog(nil, in.TargetDuty)["hooks"].(map[string]bool)
+		for hook := range hooks {
+			available := catalog["hooks"].(map[string][]string)[hook]
 			if strings.HasPrefix(hook, "Attest") != (role == "attester") || slices.Contains(available, "delayWithMilliSecond") != slices.Contains(available, "delayWithSecond") {
 				t.Fatal(role, hook, available)
 			}
@@ -110,7 +111,7 @@ func TestMillisecondHooksAndExecutor(t *testing.T) {
 	}
 	for _, val := range []string{"false", "", "invalid"} {
 		t.Setenv("AI_ALLOW_MS_DELAY", val)
-		if _, err := parseStrategy(testResponse(actions), in); err == nil || actionCatalog(12, nil)["delayWithMilliSecond"] != nil {
+		if _, err := parseStrategy(testResponse(actions), in); err == nil || actionCatalog(12)["delayWithMilliSecond"] != nil {
 			t.Fatal("leaked opt-in", val)
 		}
 	}

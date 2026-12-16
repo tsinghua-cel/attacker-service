@@ -1,12 +1,10 @@
 package aiselfish
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sort"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/tsinghua-cel/attacker-service/types"
@@ -35,7 +33,7 @@ type coverage struct {
 // Retain the original complete observation on disk; send only decision-relevant
 // constants and compact per-validator earnings to the model.
 func compactObservation(obs observationInput, view string, self int, history []pastDecision) (decisionInput, error) {
-	input := decisionInput{SchemaVersion: "4.0", RewardView: view, Self: self, KnownRoots: map[int64]string{}, Finalized: obs.Finalized}
+	input := decisionInput{SchemaVersion: "5.0", RewardView: view, Self: self, KnownRoots: map[int64]string{}}
 	var network map[string]any
 	var slots []observedSlot
 	if err := json.Unmarshal(obs.Network, &network); err != nil {
@@ -47,23 +45,109 @@ func compactObservation(obs observationInput, view string, self int, history []p
 	if network == nil || len(slots) == 0 {
 		return input, fmt.Errorf("empty network or slot window")
 	}
+	slices.SortStableFunc(slots, func(a, b observedSlot) int { return cmp.Compare(a.Slot, b.Slot) })
+	input.Current = slots[len(slots)-1].Slot
 	if obs.Current != nil {
 		input.Current = *obs.Current
 	}
+	final, err := compactFinalized(obs.Finalized, view, self)
+	if err != nil {
+		return input, err
+	}
 	if view == "self_only" {
-		final, err := selfFinalized(obs.Finalized, self)
-		if err != nil {
-			return input, err
-		}
+		input.SelfFinalized = final
+	} else {
 		input.Finalized = final
 	}
-	network["vote_format"] = []string{"vote_slot", "committee_index", "validators", "head", "source", "target", "reason?"}
 	count, _ := network["slots_per_epoch"].(float64)
 	slotsPerEpoch := int64(count)
 	if slotsPerEpoch < 1 {
 		slotsPerEpoch = 16 // Stage 1 default
 	}
 	mev := newMEVCredits(slotsPerEpoch)
+	input.Network, err = compactNetwork(network, mev)
+	if err != nil {
+		return input, err
+	}
+	// Count real samples before selecting the last sample or filtering rows.
+	quality := coverage{WindowSlots: len(slots), Warnings: append([]string{}, obs.Warnings...)}
+	labels := blockIDs(slots)
+	epoch := input.Current / slotsPerEpoch
+	input.PrevEpochBlocks = []modelSlot{}
+	input.CurEpochBlocks = []modelSlot{}
+	input.LocalReceipts = receiptTable{Columns: []string{"slot", "id", "ms", "src"}, Rows: [][]any{}}
+	if mev != nil {
+		input.LocalReceipts.Columns = append(input.LocalReceipts.Columns, "el_mev")
+	}
+	for _, s := range slots {
+		if s.Earnings != nil && len(s.Earnings.Validators) > 0 {
+			quality.EarningsSlots++
+		}
+		if len(s.Blocks) > 0 {
+			quality.BlockSlots++
+		}
+		quality.BehaviorEvents += len(s.Events)
+		for _, e := range s.Events {
+			input.SelfBehavior = append(input.SelfBehavior, []any{s.Slot, e.Kind, uidPrefix(e.UID), e.Hook, e.Action, e.Command, e.DurationMS})
+		}
+		entry := modelSlot{Slot: s.Slot, Blocks: make([]modelBlock, 0, len(s.Blocks))}
+		hasReceipt := false
+		for _, b := range s.Blocks {
+			if b.canonical() && s.Slot <= input.Current && b.Root != "" {
+				input.KnownRoots[s.Slot] = b.Root
+			}
+			if input.LocalReceipts.add(s.Slot, b, mev) {
+				hasReceipt = true
+			}
+			if b.Unavailable != "" {
+				quality.Warnings = append(quality.Warnings, b.ID+": "+b.Unavailable)
+			}
+			if b.Sync.Available && b.Sync.Signed < b.Sync.Total {
+				quality.PartialSyncBlocks++
+			}
+			entry.Blocks = append(entry.Blocks, labels.block(b))
+		}
+		if hasReceipt {
+			quality.ReceiptSlots++
+		}
+		switch s.Slot / slotsPerEpoch {
+		case epoch - 1:
+			input.PrevEpochBlocks = append(input.PrevEpochBlocks, entry)
+		case epoch:
+			input.CurEpochBlocks = append(input.CurEpochBlocks, entry)
+		default:
+			input.OlderBlocks = append(input.OlderBlocks, entry)
+		}
+	}
+	if quality.ReceiptSlots < quality.WindowSlots {
+		quality.Warnings = append(quality.Warnings, "receipt history incomplete; unknown is not late or missing")
+	}
+	if quality.EarningsSlots < quality.WindowSlots {
+		quality.Warnings = append(quality.Warnings, "earnings history incomplete; absent samples were not backfilled")
+	}
+	if quality.PartialSyncBlocks > 0 {
+		quality.Warnings = append(quality.Warnings, "partial sync participation observed; baseline rewards may include unrelated sync penalties")
+	}
+	input.DataQuality = quality
+	input.EpochEarnings = []epochTable{}
+	for _, table := range epochTables(slots, slotsPerEpoch, mev, view, self) {
+		if view == "all" && mev == nil && table.Epoch == epoch-1 {
+			input.PrevEpochEarnings = &table
+		} else {
+			input.EpochEarnings = append(input.EpochEarnings, table)
+		}
+	}
+	input.History = decisionFeedback(history, slots, self, input.Current)
+	return input, nil
+}
+
+func compactNetwork(network map[string]any, mev *mevCredits) (json.RawMessage, error) {
+	network["legend"] = map[string]any{
+		"block_id":       "slot or slot#fork; external=hex",
+		"votes":          "slot,committee,validators,head,source,target,reason?",
+		"local_receipts": "ms from slot start; g=gossip,b=block_processing",
+		"epoch_earnings": earningsColumns(mev),
+	}
 	if mev != nil && network["reward_rules"] == nil {
 		network["reward_rules"] = map[string]any{}
 	}
@@ -80,60 +164,15 @@ func compactObservation(obs observationInput, view string, self int, history []p
 		if mev != nil {
 			includeMEVRules(rules)
 		}
-	}
-	// Count real samples before selecting the last sample or filtering rows.
-	quality := coverage{WindowSlots: len(slots), Warnings: append([]string{}, obs.Warnings...)}
-	labels := shortRoots(slots)
-	recent := make([]modelSlot, 0, len(slots))
-	for _, s := range slots {
-		if s.Earnings != nil && len(s.Earnings.Validators) > 0 {
-			quality.EarningsSlots++
+		// The protocol describes accumulation, scope and null amounts once.
+		for _, key := range []string{"aggregation", "amount_encoding", "estimate_scope", "operating_cost_gwei", "execution_fees_gwei"} {
+			delete(rules, key)
 		}
-		if len(s.Blocks) > 0 {
-			quality.BlockSlots++
-		}
-		quality.BehaviorEvents += len(s.Events)
-		entry := modelSlot{Slot: s.Slot, Events: s.Events, Blocks: make([]map[string]any, 0, len(s.Blocks))}
-		hasReceipt := false
-		for _, b := range s.Blocks {
-			if b.Canonical != nil && *b.Canonical && s.Slot <= input.Current && b.Root != "" {
-				input.KnownRoots[s.Slot] = b.Root
-			}
-			if b.Receipt != nil {
-				if _, ok := b.Receipt.MS.(float64); ok {
-					hasReceipt = true
-				}
-			}
-			if b.Sync.Available && b.Sync.Signed < b.Sync.Total {
-				quality.PartialSyncBlocks++
-			}
-			entry.Blocks = append(entry.Blocks, labels.block(s.Slot, b, mev))
-		}
-		if hasReceipt {
-			quality.ReceiptSlots++
-		}
-		recent = append(recent, entry)
 	}
-	if quality.ReceiptSlots < quality.WindowSlots {
-		quality.Warnings = append(quality.Warnings, "receipt history incomplete; unknown is not late or missing")
-	}
-	if quality.EarningsSlots < quality.WindowSlots {
-		quality.Warnings = append(quality.Warnings, "earnings history incomplete; absent samples were not backfilled")
-	}
-	if quality.PartialSyncBlocks > 0 {
-		quality.Warnings = append(quality.Warnings, "partial sync participation observed; baseline rewards may include unrelated sync penalties")
-	}
-	input.DataQuality = quality
-	input.EpochEarnings = epochTables(slots, slotsPerEpoch, mev, view, self)
-	input.History = decisionFeedback(history, slots, self, input.Current)
-	var err error
-	input.Network, err = json.Marshal(network)
-	if err != nil {
-		return input, err
-	}
-	input.Recent, err = json.Marshal(recent)
-	return input, err
+	return json.Marshal(network)
 }
+
+func uidPrefix(uid string) string { return uid[:min(len(uid), 8)] }
 
 func hasRole(roles []string, role string) bool {
 	for _, r := range roles {
@@ -167,63 +206,6 @@ func selectDuty(schedule types.AISchedule, now, lead int64, attempted map[int64]
 	return first, found
 }
 
-// Whitelist the finalized envelope and row to exclude peer summaries, too.
-func selfFinalized(raw json.RawMessage, self int) (json.RawMessage, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return raw, nil
-	}
-	var sample map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &sample); err != nil {
-		return nil, err
-	}
-	result := map[string]interface{}{}
-	keys := []string{"epoch", "finalized_checkpoint_epoch", "api_finalized", "available", "scope", "unit", "unavailable_reason"}
-	for _, k := range keys {
-		if v, ok := sample[k]; ok {
-			result[k] = v
-		}
-	}
-	var rows []map[string]json.RawMessage
-	if data := sample["validators"]; data != nil {
-		if err := json.Unmarshal(data, &rows); err != nil {
-			return nil, err
-		}
-	}
-	selected := []map[string]json.RawMessage{}
-	id := strconv.Itoa(self)
-	for _, row := range rows {
-		// Snapshot indices are numbers, Beacon API indices are decimal strings.
-		idx := string(row["validator_index"])
-		if idx != id && idx != strconv.Quote(id) {
-			continue
-		}
-		clean := map[string]json.RawMessage{}
-		for _, k := range []string{"validator_index", "head", "source", "target", "inactivity", "net_gwei"} {
-			if v, ok := row[k]; ok {
-				clean[k] = v
-			}
-		}
-		selected = append(selected, clean)
-	}
-	result["validators"] = selected
-	if len(selected) == 0 {
-		result["available"] = false
-	}
-	return json.Marshal(result)
-}
-
-func dutyCatalog(maxDelay int64, roots map[int64]string, duty types.AIDuty) map[string]interface{} {
-	catalog := actionCatalog(maxDelay, roots)
-	hooks := map[string][]string{}
-	for hook, actions := range catalog["hooks"].(map[string][]string) {
-		if strings.HasPrefix(hook, "Attest") && hasRole(duty.Roles, "attester") || strings.HasPrefix(hook, "Block") && hasRole(duty.Roles, "proposer") {
-			hooks[hook] = actions
-		}
-	}
-	catalog["hooks"] = hooks
-	return catalog
-}
-
 func checkDutyStillKnown(raw json.RawMessage, duty types.AIDuty, now time.Time, seconds int) error {
 	var obs observationInput
 	if json.Unmarshal(raw, &obs) != nil || obs.ObservedAt.IsZero() || now.Sub(obs.ObservedAt) > time.Duration(2*seconds)*time.Second {
@@ -244,26 +226,25 @@ func checkDutyStillKnown(raw json.RawMessage, duty types.AIDuty, now time.Time, 
 }
 
 type pastDecision struct {
-	UID      string                 `json:"uid"`
-	Target   int64                  `json:"target_slot"`
-	Roles    []string               `json:"roles"`
-	Actions  map[string]string      `json:"actions"`
-	State    string                 `json:"decision_status"`
-	Error    string                 `json:"error,omitempty"`
-	DryRun   bool                   `json:"dry_run,omitempty"`
-	Feedback map[string]interface{} `json:"feedback"`
+	UID          string
+	Target       int64
+	Roles        []string
+	Actions      map[string]string
+	State, Error string
+	DryRun       bool
 }
 
-func decisionFeedback(history []pastDecision, slots []observedSlot, self int, current int64) []pastDecision {
-	result := append([]pastDecision{}, history...)
-	for i := range result {
-		d := &result[i]
-		phase := "observing"
+func decisionFeedback(history []pastDecision, slots []observedSlot, self int, current int64) [][]any {
+	ordered := slices.Clone(history)
+	slices.SortStableFunc(ordered, func(a, b pastDecision) int { return cmp.Compare(a.Target, b.Target) })
+	var result [][]any
+	for _, d := range ordered {
+		phase := "obs"
 		if current < d.Target {
 			phase = "target_not_reached"
 		}
 		if len(slots) > 0 && d.Target < slots[0].Slot {
-			phase = "outside_history_window"
+			phase = "out"
 		}
 		if d.DryRun {
 			phase = "not_executed_dry_run"
@@ -278,7 +259,7 @@ func decisionFeedback(history []pastDecision, slots []observedSlot, self int, cu
 				}
 			}
 			for _, b := range slot.Blocks {
-				if b.Canonical == nil || !*b.Canonical {
+				if !b.canonical() {
 					continue
 				}
 				if id, err := b.Proposer.Int64(); err == nil && slot.Slot == d.Target && id == int64(self) {
@@ -291,8 +272,18 @@ func decisionFeedback(history []pastDecision, slots []observedSlot, self int, cu
 				}
 			}
 		}
-		d.Feedback = map[string]any{"state": phase, "hooks": events, "votes": votes, "blocks": blocks}
+		roles := ""
+		if hasRole(d.Roles, "attester") {
+			roles += "A"
+		}
+		if hasRole(d.Roles, "proposer") {
+			roles += "P"
+		}
+		row := []any{uidPrefix(d.UID), d.Target, roles, d.Actions, d.State, phase, events, votes, blocks}
+		if d.Error != "" {
+			row = append(row, d.Error)
+		}
+		result = append(result, row)
 	}
-	sort.SliceStable(result, func(i, j int) bool { return result[i].Target < result[j].Target })
 	return result
 }

@@ -61,17 +61,22 @@ func payloadFixture(t *testing.T, current int64) (observationInput, []pastDecisi
 		Duties: types.AISchedule{AnchorRoot: fixtureRoot(current), Opportunities: []types.AIDuty{{Slot: current + 3, Roles: []string{"attester"}}, {Slot: current + 8, Roles: []string{"proposer"}}}}}
 	var history []pastDecision
 	for i := int64(0); i < 10; i++ {
-		history = append(history, pastDecision{UID: fmt.Sprintf("00000000-0000-4000-8000-%012d", i), Target: 96 + i*8, Roles: []string{"attester"}, State: "applied", Actions: map[string]string{}})
+		history = append(history, pastDecision{UID: fmt.Sprintf("%08d-0000-4000-8000-000000000000", i), Target: 96 + i*8, Roles: []string{"attester"}, State: "applied", Actions: map[string]string{}})
 	}
 	return obs, history
 }
 
-func fixturePayload(t *testing.T, current int64) []byte {
+func fixturePayload(t *testing.T, current int64, self int, role string, finalized bool) (string, []byte) {
 	obs, history := payloadFixture(t, current)
 	if len(obs.Recent) <= 180000 {
 		t.Fatalf("undersized raw window: %d bytes", len(obs.Recent))
 	}
-	in, err := compactObservation(obs, "all", 3, history)
+	obs.Recent = bytes.ReplaceAll(obs.Recent, []byte("126.728591"), []byte(fmt.Sprintf("%d.728591", 124+self)))
+	obs.Duties.Opportunities[0].Roles = []string{role}
+	if !finalized {
+		obs.Finalized = json.RawMessage(`{"epoch":112,"available":false,"scope":"attestation rewards only","unavailable_reason":"reward API unavailable, empty, or not finalized"}`)
+	}
+	in, err := compactObservation(obs, "all", self, history)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,40 +84,56 @@ func fixturePayload(t *testing.T, current int64) []byte {
 		t.Fatal("lost raw coverage or roots")
 	}
 	in.ExecutionMode = "apply"
-	in.MemoryScope = "current service process; last 64 decisions; chain observations are not causal profit attribution"
+	in.MemoryScope = "current service process; last 64 decisions"
 	in.SelfDuties = obs.Duties
 	in.TargetDuty = obs.Duties.Opportunities[0]
 	in.Target = current + 3
 	in.RequestID = fmt.Sprintf("00000000-0000-4000-8000-%012d", current)
 	in.Timing = map[string]any{"wall_clock_slot": current, "request_at": "2026-12-16T11:00:01Z", "observed_at": "2026-12-16T11:00:00Z", "target_start_at": "2026-12-16T11:00:18Z", "request_deadline": "2026-12-16T11:00:17.75Z", "observation_age_ms": 1000, "provider_timeout_seconds": 15}
-	in.Available = dutyCatalog(12, in.KnownRoots, in.TargetDuty)
-	return fixtureJSON(t, in)
+	in.MaxDelay = 12
+	system, user, err := in.messages()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return system, user
+}
+
+func checkPrefix(t *testing.T, a, b []byte, systemA, systemB string) {
+	t.Helper()
+	common := 0
+	for common < min(len(a), len(b)) && a[common] == b[common] {
+		common++
+	}
+	t.Logf("user %d / %d bytes, common %d (%.2f%% / %.2f%%), system %d bytes", len(a), len(b), common, 100*float64(common)/float64(len(a)), 100*float64(common)/float64(len(b)), len(systemA))
+	// Only the closing ']' of the shorter current epoch can differ.
+	end := bytes.Index(a, []byte(`],"older_blocks":`))
+	if systemA == "" || systemA != systemB || end < 0 || common != end || common*2 <= max(len(a), len(b)) {
+		t.Fatal("early prefix divergence", end)
+	}
+	if max(len(a), len(b)) >= 13000 {
+		t.Fatal("payload budget exceeded")
+	}
 }
 
 func TestPayloadSize(t *testing.T) {
 	t.Setenv("AI_ALLOW_MS_DELAY", "false")
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
-	// Measured by running this same fixture through the v3 serializer at 43793e6.
-	a, b := fixturePayload(t, 175), fixturePayload(t, 176)
-	for _, tc := range []struct {
-		before int
-		after  []byte
-	}{{209854, a}, {209884, b}} {
-		t.Logf("user: %d -> %d bytes (%.2f%% reduction)", tc.before, len(tc.after), 100*(1-float64(len(tc.after))/float64(tc.before)))
-		if len(tc.after) >= 18000 || len(tc.after)*10 >= tc.before {
-			t.Fatal("payload budget exceeded")
-		}
+	// Epoch 11, three slots of lead. Validator 2 targets 181 and validator 7 targets 184.
+	sa, a := fixturePayload(t, 178, 2, "attester", true)
+	sb, b := fixturePayload(t, 181, 7, "proposer", true)
+	sc, c := fixturePayload(t, 179, 2, "attester", true)
+	t.Run("cross-node", func(t *testing.T) { checkPrefix(t, a, b, sa, sb) })
+	t.Run("same-node", func(t *testing.T) { checkPrefix(t, a, c, sa, sc) })
+	t.Run("unavailable-finalized", func(t *testing.T) {
+		sa, a := fixturePayload(t, 1861, 2, "attester", false)
+		sb, b := fixturePayload(t, 1864, 7, "proposer", false)
+		checkPrefix(t, a, b, sa, sb)
+	})
+	if !bytes.Contains(a, []byte(`"AttestBeforeSign":true`)) || bytes.Contains(a, []byte(`"BlockBeforeSign":true`)) ||
+		!bytes.Contains(b, []byte(`"BlockBeforeSign":true`)) || bytes.Contains(b, []byte(`"AttestBeforeSign":true`)) {
+		t.Fatal("role mask incorrect")
 	}
-	common := 0
-	for common < min(len(a), len(b)) && a[common] == b[common] {
-		common++
-	}
-	t.Logf("common prefix: %d user bytes + %d system bytes", common, len(systemPrompt()))
-	if common < 1600 || !bytes.Contains(a[:common], []byte(`"observed_slots":[`)) {
-		t.Fatal("early prefix divergence")
-	}
-	// Both rounds have the same duty type but the observed slot list advances.
-	fields := []string{"schema_version", "reward_view", "execution_mode", "memory_scope", "network", "available_actions", "self_validator_index", "strategy_level", "finalized_attestation_rewards", "epoch_earnings", "recent_slots", "decision_history", "data_quality", "self_duties", "target_duty", "current_slot", "target_slot", "request_id", "timing"}
+	fields := []string{"schema_version", "reward_view", "execution_mode", "memory_scope", "network", "action_rules", "finalized_attestation_rewards", "prev_epoch_earnings", "prev_epoch_blocks", "cur_epoch_blocks", "older_blocks", "epoch_earnings", "local_receipts", "self_validator_index", "strategy_level", "decision_history", "available_actions", "data_quality", "self_duties", "target_duty", "current_slot", "target_slot", "request_id", "timing"}
 	dec := json.NewDecoder(bytes.NewReader(a))
 	dec.Token()
 	for _, field := range fields {
@@ -128,9 +149,39 @@ func TestPayloadSize(t *testing.T) {
 	if dec.More() {
 		t.Fatal("unexpected input field")
 	}
-	for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(144)} {
+	for _, field := range []string{`"earnings":`, `"received_at_unix_nano":`, `"dry_run":false`, `"error":""`, `"causal_profit_attribution"`, `"self_behavior":[]`, fixtureRoot(160), `"recent_slots":`, `"receipt_ms":`, `"receipt_src":`} {
 		if bytes.Contains(a, []byte(field)) {
 			t.Fatal(field)
+		}
+	}
+}
+
+func TestSharedChainAcrossAgents(t *testing.T) {
+	obs, _ := payloadFixture(t, 181)
+	raw := bytes.Clone(obs.Recent)
+	for _, tc := range []struct{ view, rate string }{
+		{"all", "0"}, {"self_only", "0"}, {"all", "1000"}, {"self_only", "1000"},
+	} {
+		t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", tc.rate)
+		var prefix []byte
+		for v := 2; v < 16; v++ {
+			local := obs
+			local.Recent = bytes.ReplaceAll(raw, []byte("126.728591"), []byte(fmt.Sprint(110+v)))
+			in, err := compactObservation(local, tc.view, v, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			in.MaxDelay = 12
+			in.TargetDuty = obs.Duties.Opportunities[v%2]
+			_, data, err := in.messages()
+			if err != nil {
+				t.Fatal(err)
+			}
+			shared, _, found := bytes.Cut(data, []byte(`,"older_blocks":`))
+			if !found || (prefix != nil && !bytes.Equal(shared, prefix)) {
+				t.Fatal(tc, v)
+			}
+			prefix = shared
 		}
 	}
 }
@@ -139,19 +190,19 @@ func TestEpochSamplesAndPrivacy(t *testing.T) {
 	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
 	obs, h := payloadFixture(t, 176)
 	all, err := compactObservation(obs, "all", 3, h)
-	if err != nil || len(all.EpochEarnings) != 3 {
+	if err != nil || len(all.EpochEarnings) != 2 || all.PrevEpochEarnings == nil {
 		t.Fatal(err, all.EpochEarnings)
 	}
 	for i, want := range []int64{159, 175, 176} {
-		table := all.EpochEarnings[i]
+		table := []epochTable{all.EpochEarnings[0], *all.PrevEpochEarnings, all.EpochEarnings[1]}[i]
 		if table.Epoch != want/16 || table.AsOf != want || len(table.Rows) != 16 || table.Notes != nil {
 			t.Fatal(table)
 		}
-		if row := table.Rows[0]; *(row[1].(*string)) != fmt.Sprint(32000000000+want*1000) || len(row) != len(table.Columns) {
+		if row := table.Rows[0]; row[1] != 32000000000+want*1000 || len(row) != len(earningsColumns(nil)) {
 			t.Fatal(row)
 		}
 	}
-	if all.EpochEarnings[0].Rows[0][4] != "STH" || all.EpochEarnings[2].Rows[0][4] != "---" || all.EpochEarnings[2].Rows[0][3] != "due" {
+	if all.EpochEarnings[0].Rows[0][4] != "STH" || all.EpochEarnings[1].Rows[0][4] != "---" || all.EpochEarnings[1].Rows[0][3] != "due" {
 		t.Fatal("wrong participation state")
 	}
 	var slots []map[string]json.RawMessage
@@ -169,8 +220,60 @@ func TestEpochSamplesAndPrivacy(t *testing.T) {
 			t.Fatal(table)
 		}
 	}
-	if strings.Count(string(self.Finalized), "validator_index") != 1 || !strings.Contains(string(self.Finalized), `"validator_index":"3"`) {
-		t.Fatal(string(self.Finalized))
+	if self.PrevEpochEarnings != nil || self.Finalized != nil || !bytes.Contains(self.SelfFinalized, []byte(`"rows":[[3,23142,42977,23142,0,89261]]`)) {
+		t.Fatal(string(self.SelfFinalized))
+	}
+}
+
+func TestEpochWindowAndLocalReceipts(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
+	for current := int64(176); current < 192; current++ {
+		obs, _ := payloadFixture(t, current)
+		in, err := compactObservation(obs, "all", 2, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(in.PrevEpochBlocks) != 16 || len(in.CurEpochBlocks) != int(current-175) || len(in.OlderBlocks) != int(191-current) || len(in.LocalReceipts.Rows) != 32 {
+			t.Fatal("window partition", current)
+		}
+		next := current - 31
+		for _, group := range [][]modelSlot{in.OlderBlocks, in.PrevEpochBlocks, in.CurEpochBlocks} {
+			for _, slot := range group {
+				b := slot.Blocks[0]
+				r := in.LocalReceipts.Rows[next-current+31]
+				parent := fmt.Sprint(next - 1)
+				if next == current-31 {
+					parent = fixtureRoot(next - 1)[:10]
+				}
+				if slot.Slot != next || b.ID != fmt.Sprint(next) || b.Parent != parent || r[0] != next || r[1] != b.ID || r[2] != 126.7 || r[3] != "g" {
+					t.Fatal(next, slot, r)
+				}
+				next++
+			}
+		}
+		if bytes.Contains(fixtureJSON(t, in), []byte(`"decision_history"`)) {
+			t.Fatal("empty history")
+		}
+	}
+}
+
+func TestPayloadTimingOptions(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
+	t.Setenv("AI_EL_MEV_CAP_MS", "2500")
+	t.Setenv("AI_ALLOW_MS_DELAY", "true")
+	obs, _ := payloadFixture(t, 181)
+	for _, view := range []string{"all", "self_only"} {
+		in, err := compactObservation(obs, view, 7, nil)
+		if err != nil || in.PrevEpochEarnings != nil || len(in.EpochEarnings) != 3 || in.LocalReceipts.Columns[4] != "el_mev" || in.LocalReceipts.Rows[0][4] != "127000" {
+			t.Fatal(view, err, in.LocalReceipts)
+		}
+		if bytes.Contains(fixtureJSON(t, in.PrevEpochBlocks), []byte("el_mev")) || (view == "self_only" && (len(in.EpochEarnings[1].Rows) != 1 || in.Finalized != nil)) {
+			t.Fatal(view)
+		}
+	}
+	_, wire := fixturePayload(t, 181, 7, "proposer", true)
+	if !bytes.Contains(wire, []byte(`"delayWithMilliSecond":{"max":12000`)) || bytes.Contains(wire, []byte(`"prev_epoch_earnings"`)) {
+		t.Fatal("timing rules")
 	}
 }
 
@@ -214,7 +317,7 @@ func TestCompactForksAndGroupedVotes(t *testing.T) {
  {"vote_slot":29,"committee_index":1,"head_root":%q,"attesting_validator_indices":null,"unavailable_reason":"unknown"}
  ]},{"root":%q,"canonical_at_observation":false,"votes":null}],
  "self_behavior":[{"kind":"hook_returned","slot":30,"strategy_uid":"a"}]},
- {"slot":31,"blocks":[{"root":%q,"parent_root":%q,"canonical_at_observation":true,"votes":[]}]}
+ {"slot":31,"blocks":[{"root":%q,"parent_root":%q,"canonical_at_observation":true,"node_receipt":{"source":"block_processing","since_slot_start_ms":1.56},"votes":[]}]}
  ]`, first, fixtureRoot(29), first, second, first, first, second, first, second, second, second, fixtureRoot(31), first)
 	obs := observationInput{Network: json.RawMessage(`{}`), Current: &current, Recent: json.RawMessage(raw)}
 	in, err := compactObservation(obs, "all", 3, []pastDecision{{UID: "a", Target: 30, State: "applied"}})
@@ -222,25 +325,41 @@ func TestCompactForksAndGroupedVotes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, want := range []string{
-		`"root":"0xdeadbeef1"`, `"parent":"0xdeadbeef1"`, `"root":"0xdeadbeef2"`,
-		`"receipt_ms":126.7,"receipt_src":"gossip"`, `"canon":false`,
-		`[29,0,[1,3,9],"0xdeadbeef1","0:0xdeadbeef2","1:0xdeadbeef1"]`,
-		`[29,1,[1],"0xdeadbeef2",null,null]`, `[29,1,null,"0xdeadbeef2",null,null,"unknown"]`,
-		`"votes":null`, `"votes":[]`, `"self_behavior":[{`,
+		`"id":"30"`, `"parent":"30"`, `"id":"30#a"`,
+		`[30,"30",126.7,"g"]`, `[31,"31",1.6,"b"]`, `"canon":false`,
+		`[29,0,[1,3,9],"30","0:30#a","1:30"]`,
+		`[29,1,[1],"30#a",null,null]`, `[29,1,null,"30#a",null,null,"unknown"]`,
+		`"votes":null`, `"votes":[]`, `"self_behavior":[[30,"hook_returned","a","","",null,0]]`,
 	} {
-		if !strings.Contains(string(in.Recent), want) {
-			t.Fatalf("missing %s in %s", want, in.Recent)
+		if !strings.Contains(string(fixtureJSON(t, in)), want) {
+			t.Fatalf("missing %s in %s", want, fixtureJSON(t, in))
 		}
 	}
-	if in.History[0].Feedback["hooks"] != 1 || in.History[0].Feedback["blocks"] != 1 {
+	if in.History[0][6] != 1 || in.History[0][8] != 1 {
 		t.Fatal(in.History)
 	}
-	selectors := actionCatalog(12, in.KnownRoots)["root_selectors"]
+	selectors := dutyCatalog(in.KnownRoots, types.AIDuty{})["root_selectors"]
 	if !strings.Contains(string(fixtureJSON(t, selectors)), `"observed_slots":[30,31]`) {
 		t.Fatal(selectors)
 	}
 	strategy := types.Strategy{Slots: []types.SlotStrategy{{Actions: map[string]string{"AttestBeforeSign": "modifyAttestHead:30"}}}}
 	if checkSelectedRoots(strategy, in, rootBackend{root: first}) != nil || checkSelectedRoots(strategy, in, rootBackend{root: first[:65] + "d"}) == nil {
 		t.Fatal("must compare full root")
+	}
+}
+
+func TestForkOrderAndExternalCollisions(t *testing.T) {
+	a, b := fixtureRoot(2), fixtureRoot(3)
+	if a > b {
+		a, b = b, a
+	}
+	x := "0xdeadbeef1" + strings.Repeat("a", 55)
+	y := "0xdeadbeef2" + strings.Repeat("a", 55)
+	slots := []observedSlot{{Slot: 42, Blocks: []observedBlock{
+		{Root: strings.ToUpper(b), Parent: x}, {Root: a, Parent: y},
+	}}}
+	labels := blockIDs(slots)
+	if labels.id(a) != "42#a" || labels.id(b) != "42#b" || labels.id(x) != x[:11] || labels.id(y) != y[:11] || forkSuffix(26) != "aa" {
+		t.Fatal(labels)
 	}
 }

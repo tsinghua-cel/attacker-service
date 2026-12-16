@@ -1,6 +1,7 @@
 package aiselfish
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"slices"
@@ -34,11 +35,10 @@ type validatorEarnings struct {
 }
 
 type epochTable struct {
-	Epoch   int64                        `json:"epoch"`
-	AsOf    int64                        `json:"as_of_slot"`
-	Columns []string                     `json:"columns"`
-	Rows    [][]any                      `json:"rows"`
-	Notes   map[string]map[string]string `json:"notes,omitempty"`
+	Epoch int64                        `json:"epoch"`
+	AsOf  int64                        `json:"as_of_slot"`
+	Rows  [][]any                      `json:"rows"`
+	Notes map[string]map[string]string `json:"notes,omitempty"`
 }
 
 func (v validatorEarnings) flags() any {
@@ -70,6 +70,32 @@ func dutyState(state string) string {
 	}
 }
 
+// Keep large amounts exact for JSON consumers that decode numbers as float64.
+func amount(value *string) any {
+	if value == nil {
+		return nil
+	}
+	if n, err := strconv.ParseInt(*value, 10, 64); err == nil && n > -(1<<53) && n < 1<<53 {
+		return n
+	}
+	return *value
+}
+
+// All epochs in a request use the same columns, advertised once in network.
+func earningsColumns(mev *mevCredits) []string {
+	columns := []string{"v", "bal", "duty_slot", "duty_state", "flags", "prop", "sync", "att_prov"}
+	if mev != nil {
+		columns = append(columns, "el_mev")
+	}
+	columns = append(columns, "est")
+	return columns
+}
+
+// Validator order in a Beacon API response is not part of the chain state.
+func sortValidatorRows(rows [][]any) {
+	slices.SortStableFunc(rows, func(a, b []any) int { return cmp.Compare(a[0].(int64), b[0].(int64)) })
+}
+
 // The collector samples in chronological order. At a boundary the sampled
 // head (and hence its earnings epoch) can lag the observation slot.
 func epochTables(slots []observedSlot, slotsPerEpoch int64, mev *mevCredits, view string, self int) []epochTable {
@@ -88,15 +114,10 @@ func epochTables(slots []observedSlot, slotsPerEpoch int64, mev *mevCredits, vie
 		}
 		latest[epoch] = s
 	}
-	columns := []string{"v", "bal", "duty_slot", "duty_state", "flags", "prop", "sync", "att_prov"}
-	if mev != nil {
-		columns = append(columns, "el_mev")
-	}
-	columns = append(columns, "est")
 	tables := make([]epochTable, 0, len(latest))
 	for _, epoch := range slices.Sorted(maps.Keys(latest)) {
 		s := latest[epoch]
-		table := epochTable{Epoch: epoch, AsOf: s.Slot, Columns: columns, Rows: [][]any{}}
+		table := epochTable{Epoch: epoch, AsOf: s.Slot, Rows: [][]any{}}
 		if s.Earnings.HeadSlot != nil {
 			table.AsOf = *s.Earnings.HeadSlot
 		}
@@ -105,14 +126,14 @@ func epochTables(slots []observedSlot, slotsPerEpoch int64, mev *mevCredits, vie
 			if err != nil || id < 0 || (view == "self_only" && id != int64(self)) {
 				continue
 			}
-			row := []any{id, v.Balance, v.Duty, dutyState(v.State), v.flags(), v.Credits.Proposer, v.Credits.Sync, v.Attestation.Net}
+			row := []any{id, amount(v.Balance), v.Duty, dutyState(v.State), v.flags(), amount(v.Credits.Proposer), amount(v.Credits.Sync), amount(v.Attestation.Net)}
 			est := v.Estimate
 			if mev != nil {
 				var credit string
 				credit, est = mev.addToEstimate(epoch, id, est)
-				row = append(row, credit)
+				row = append(row, amount(&credit))
 			}
-			table.Rows = append(table.Rows, append(row, est))
+			table.Rows = append(table.Rows, append(row, amount(est)))
 			if v.Unavailable != "" || v.CreditUnavailable != "" {
 				if table.Notes == nil {
 					table.Notes = map[string]map[string]string{}
@@ -127,7 +148,67 @@ func epochTables(slots []observedSlot, slotsPerEpoch int64, mev *mevCredits, vie
 				table.Notes[strconv.FormatInt(id, 10)] = notes
 			}
 		}
+		sortValidatorRows(table.Rows)
 		tables = append(tables, table)
 	}
 	return tables
+}
+
+// Only expose expected envelope and row fields. In particular, peer totals
+// and rankings must never survive self_only filtering.
+func compactFinalized(raw json.RawMessage, view string, self int) (json.RawMessage, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return raw, nil
+	}
+	var sample map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &sample); err != nil {
+		return nil, err
+	}
+	result := map[string]any{}
+	for _, key := range []string{"epoch", "finalized_checkpoint_epoch", "api_finalized", "available", "scope", "unit", "unavailable_reason"} {
+		if v, ok := sample[key]; ok {
+			result[key] = v
+		}
+	}
+	var validators []map[string]json.RawMessage
+	if data := sample["validators"]; data != nil {
+		if err := json.Unmarshal(data, &validators); err != nil {
+			return nil, err
+		}
+	}
+	columns := []string{"validator_index", "source", "target", "head", "inactivity", "net_gwei"}
+	rows := [][]any{}
+	for _, v := range validators {
+		var index json.Number
+		if err := json.Unmarshal(v["validator_index"], &index); err != nil {
+			continue
+		}
+		id, err := index.Int64()
+		if err != nil || id < 0 || (view == "self_only" && id != int64(self)) {
+			continue
+		}
+		row := []any{id}
+		for _, key := range columns[1:] {
+			var n json.Number
+			if raw := v[key]; raw != nil {
+				if err := json.Unmarshal(raw, &n); err != nil {
+					return nil, err
+				}
+			}
+			var value any
+			if n != "" {
+				str := n.String()
+				value = amount(&str)
+			}
+			row = append(row, value)
+		}
+		rows = append(rows, row)
+	}
+	if len(rows) > 0 {
+		sortValidatorRows(rows)
+		result["columns"], result["rows"] = columns, rows
+	} else {
+		result["available"] = false
+	}
+	return json.Marshal(result)
 }

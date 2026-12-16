@@ -6,6 +6,8 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/tsinghua-cel/attacker-service/types"
 )
@@ -20,6 +22,7 @@ type observedSlot struct {
 }
 
 type observedBlock struct {
+	ID        string      `json:"-"`
 	Root      string      `json:"root"`
 	Parent    string      `json:"parent_root"`
 	Proposer  json.Number `json:"proposer_index"`
@@ -52,24 +55,62 @@ type observedVote struct {
 	Unavailable string      `json:"unavailable_reason"`
 }
 
-// Compare sorted neighbors so every occurrence, including a checkpoint that
-// collides with a parent, gets the same shortest unambiguous prefix.
 type rootLabels map[string]string
 
-func shortRoots(slots []observedSlot) rootLabels {
+// Extend the alphabet after #z so even large fork sets get unique IDs.
+func forkSuffix(index int) string {
+	if index < 26 {
+		return string(rune('a' + index))
+	}
+	return forkSuffix(index/26-1) + forkSuffix(index%26)
+}
+
+// Sort the decoded copy, never the disk observation. Assign all block IDs
+// before resolving references, including votes for competing blocks.
+func blockIDs(slots []observedSlot) rootLabels {
 	labels := rootLabels{}
 	for _, s := range slots {
-		for _, b := range s.Blocks {
-			labels[b.Root] = ""
-			labels[b.Parent] = ""
-			for _, v := range b.Votes {
-				labels[v.Head] = ""
-				labels[v.Source.Root] = ""
-				labels[v.Target.Root] = ""
+		slices.SortStableFunc(s.Blocks, func(a, b observedBlock) int {
+			if a.canonical() != b.canonical() {
+				if a.canonical() {
+					return -1
+				}
+				return 1
+			}
+			return strings.Compare(strings.ToLower(a.Root), strings.ToLower(b.Root))
+		})
+		fork := 0
+		for i := range s.Blocks {
+			b := &s.Blocks[i]
+			b.ID = strconv.FormatInt(s.Slot, 10)
+			if !b.canonical() {
+				b.ID += "#" + forkSuffix(fork)
+				fork++
+			}
+			if b.Root != "" {
+				labels[strings.ToLower(b.Root)] = b.ID
 			}
 		}
 	}
-	roots := slices.Sorted(maps.Keys(labels))
+	// Only out-of-window references compete for a short hex prefix.
+	external := map[string]bool{}
+	add := func(root string) {
+		r := strings.ToLower(root)
+		if r != "" && labels[r] == "" {
+			external[r] = true
+		}
+	}
+	for _, s := range slots {
+		for _, b := range s.Blocks {
+			add(b.Parent)
+			for _, v := range b.Votes {
+				add(v.Head)
+				add(v.Source.Root)
+				add(v.Target.Root)
+			}
+		}
+	}
+	roots := slices.Sorted(maps.Keys(external))
 	for i, r := range roots {
 		n := min(10, len(r))
 		for _, other := range roots[max(0, i-1):min(len(roots), i+2)] {
@@ -85,11 +126,15 @@ func shortRoots(slots []observedSlot) rootLabels {
 	return labels
 }
 
+func (b observedBlock) canonical() bool { return b.Canonical != nil && *b.Canonical }
+
+func (labels rootLabels) id(root string) string { return labels[strings.ToLower(root)] }
+
 func (labels rootLabels) checkpoint(c checkpoint) any {
 	if c.Epoch == "" || c.Root == "" {
 		return nil
 	}
-	return c.Epoch.String() + ":" + labels[c.Root]
+	return c.Epoch.String() + ":" + labels.id(c.Root)
 }
 
 // Merge only known memberships within a single block, in first-seen order.
@@ -124,7 +169,7 @@ func (labels rootLabels) votes(raw []observedVote) [][]any {
 			slices.Sort(v.Validators)
 			v.Validators = slices.Compact(v.Validators)
 		}
-		row := []any{v.Slot, integer(v.Committee), v.Validators, labels[v.Head], labels.checkpoint(v.Source), labels.checkpoint(v.Target)}
+		row := []any{v.Slot, integer(v.Committee), v.Validators, labels.id(v.Head), labels.checkpoint(v.Source), labels.checkpoint(v.Target)}
 		if v.Unavailable != "" {
 			row = append(row, v.Unavailable)
 		}
@@ -142,33 +187,50 @@ func integer(value json.Number) any {
 }
 
 type modelSlot struct {
-	Slot   int64              `json:"slot"`
-	Blocks []map[string]any   `json:"blocks"`
-	Events []types.AIBehavior `json:"self_behavior,omitempty"`
+	Slot   int64        `json:"slot"`
+	Blocks []modelBlock `json:"blocks"`
 }
 
-func (labels rootLabels) block(slot int64, b observedBlock, mev *mevCredits) map[string]any {
-	out := map[string]any{
-		"root": labels[b.Root], "parent": labels[b.Parent],
-		"proposer": integer(b.Proposer), "canon": b.Canonical,
-		"receipt_ms": nil, "sync": nil, "votes": labels.votes(b.Votes),
-	}
-	if b.Unavailable != "" {
-		out["unavailable_reason"] = b.Unavailable
-	}
-	if b.Receipt != nil {
-		if ms, ok := b.Receipt.MS.(float64); ok {
-			out["receipt_ms"] = math.Round(ms*10) / 10
-		}
-		if b.Receipt.Source != "" {
-			out["receipt_src"] = b.Receipt.Source
-		}
-	}
+type modelBlock struct {
+	ID        string  `json:"id"`
+	Parent    string  `json:"parent"`
+	Proposer  any     `json:"proposer"`
+	Canonical *bool   `json:"canon"`
+	Sync      *string `json:"sync"`
+	Votes     [][]any `json:"votes"`
+}
+
+func (labels rootLabels) block(b observedBlock) modelBlock {
+	out := modelBlock{ID: b.ID, Parent: labels.id(b.Parent), Proposer: integer(b.Proposer), Canonical: b.Canonical, Votes: labels.votes(b.Votes)}
 	if b.Sync.Available {
-		out["sync"] = fmt.Sprintf("%d/%d", b.Sync.Signed, b.Sync.Total)
-	}
-	if mev != nil {
-		out["el_mev_gwei"] = mev.creditBlock(slot, b)
+		sync := fmt.Sprintf("%d/%d", b.Sync.Signed, b.Sync.Total)
+		out.Sync = &sync
 	}
 	return out
+}
+
+type receiptTable struct {
+	Columns []string `json:"columns"`
+	Rows    [][]any  `json:"rows"`
+}
+
+func (t *receiptTable) add(slot int64, b observedBlock, mev *mevCredits) bool {
+	var ms, source any
+	if b.Receipt != nil {
+		if value, ok := b.Receipt.MS.(float64); ok {
+			ms = math.Round(value*10) / 10
+		}
+		switch b.Receipt.Source {
+		case "gossip":
+			source = "g"
+		case "block_processing":
+			source = "b"
+		}
+	}
+	row := []any{slot, b.ID, ms, source}
+	if mev != nil {
+		row = append(row, mev.creditBlock(slot, b))
+	}
+	t.Rows = append(t.Rows, row)
+	return ms != nil
 }
