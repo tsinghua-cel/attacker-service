@@ -235,13 +235,17 @@ def overrides(args, validator, start):
     else:
         ms = getattr(args, "allow_ms_delay", False)
         rate = getattr(args, "el_mev_rate", 0)
+        threshold = getattr(args, "el_mev_threshold_ms", 0)
         key = getattr(args, "prompt_cache_key", None)
         if key is None:
             key = f"ai-selfish-v52-{env['AI_REWARD_VIEW']}-mev{rate}-ms{int(ms)}"
+            if threshold > 0:
+                key += f"-thr{threshold}"
         env.update(
             AI_PROMPT_CACHE_KEY=key,
             AI_ALLOW_MS_DELAY=str(ms).lower(),
             AI_EL_MEV_RATE_GWEI_PER_MS=rate,
+            AI_EL_MEV_THRESHOLD_MS=threshold,
             AI_EL_MEV_CAP_MS=getattr(args, "el_mev_cap_ms", 2500),
         )
     return env
@@ -525,6 +529,7 @@ def main():
     parser.add_argument("--allow-ms-delay", action="store_true", help="enable millisecond waits for agents")
     parser.add_argument("--el-mev-rate", type=int, default=0, help="simulated proposer Gwei/ms (0 disables)")
     parser.add_argument("--el-mev-cap-ms", type=int, default=2500, help="receipt offset cap (100..60000 ms)")
+    parser.add_argument("--el-mev-threshold-ms", type=int, default=0, help="initial receipt delay earning no EL/MEV (ms)")
     parser.add_argument("--lead-slots", type=int, default=3)
     parser.add_argument("--timeout", type=int, default=15)
     parser.add_argument("--root", type=Path, default=ROOT)
@@ -532,6 +537,8 @@ def main():
     args = parser.parse_args()
     if not 0 <= args.el_mev_rate < 2**63 or not 100 <= args.el_mev_cap_ms <= 60000:
         parser.error("expected a nonnegative int64 EL/MEV rate and a cap of 100..60000 ms")
+    if args.el_mev_threshold_ms < 0 or (args.el_mev_rate > 0 and args.el_mev_threshold_ms > args.el_mev_cap_ms):
+        parser.error("EL/MEV threshold must be nonnegative and cannot exceed the cap when the rate is positive")
     if not (
         1 <= args.lead_slots <= 256
         and 1 <= args.timeout <= 300

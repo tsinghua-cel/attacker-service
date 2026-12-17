@@ -461,6 +461,7 @@ def finalized_income(run, manifest, epochs):
     """Join by finalized slot and root, independent of the observer's provisional fork choice."""
     rate = manifest["el_mev_rate"]
     cap = manifest.get("el_mev_cap_ms", 2500)
+    threshold = manifest.get("el_mev_threshold_ms", 0)
     receipts = {
         (block["slot"], block["root"]): {}
         for epoch in epochs
@@ -489,7 +490,7 @@ def finalized_income(run, manifest, epochs):
                 continue
             # Match math.Round for nonnegative offsets, including half milliseconds.
             ms = median(ms for _, ms in samples.values())
-            totals[v] += min(cap, math.floor(ms + 0.5)) * rate
+            totals[v] += max(0, min(cap, math.floor(ms + 0.5)) - threshold) * rate
         for row in epoch["validators"]:
             v = row["validator_index"]
             cl = int(row["settled_gwei"]) if row.get("settled_gwei") is not None else None

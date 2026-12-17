@@ -13,8 +13,8 @@ type proposerEpoch struct {
 // One accumulator per model request. The collector supplies slots oldest first
 // and marks the canonical branch against the latest observation's head.
 type mevCredits struct {
-	rate, capMS, slotsPerEpoch int64
-	totals                     map[proposerEpoch]*big.Int
+	rate, capMS, thresholdMS, slotsPerEpoch int64
+	totals                                  map[proposerEpoch]*big.Int
 }
 
 func newMEVCredits(slots int64) *mevCredits {
@@ -26,7 +26,13 @@ func newMEVCredits(slots int64) *mevCredits {
 	if capMS < 100 || capMS > 60000 {
 		capMS = 2500
 	}
-	return &mevCredits{rate, capMS, slots, make(map[proposerEpoch]*big.Int)}
+	return &mevCredits{
+		rate:          rate,
+		capMS:         capMS,
+		thresholdMS:   slotSetting("AI_EL_MEV_THRESHOLD_MS"),
+		slotsPerEpoch: slots,
+		totals:        make(map[proposerEpoch]*big.Int),
+	}
 }
 
 func includeMEVRules(rules map[string]interface{}) {
@@ -55,7 +61,8 @@ func (m *mevCredits) creditBlock(slot int64, b observedBlock) any {
 	if !ok || ms < 0 {
 		return nil
 	}
-	effective := int64(min(math.Round(ms), float64(m.capMS)))
+	capped := int64(min(math.Round(ms), float64(m.capMS)))
+	effective := max(0, capped-m.thresholdMS)
 	// Products and epoch totals can exceed int64 even with a valid int64 rate.
 	income := new(big.Int).Mul(big.NewInt(effective), big.NewInt(m.rate))
 	if proposer, err := b.Proposer.Int64(); err == nil && proposer >= 0 {

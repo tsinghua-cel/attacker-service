@@ -267,8 +267,9 @@ class Stage1(unittest.TestCase):
     def test_timing_cli(self):
         base = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1", "--run-id", "R1-C"]
         for flags, expected in [
-            ([], ("false", 0, 2500)),
-            (["--allow-ms-delay", "--el-mev-rate", "1000", "--el-mev-cap-ms", "100"], ("true", 1000, 100)),
+            ([], ("false", 0, 2500, 0)),
+            (["--allow-ms-delay", "--el-mev-rate", "1000", "--el-mev-cap-ms", "100",
+              "--el-mev-threshold-ms", "100"], ("true", 1000, 100, 100)),
         ]:
             with (
                 patch.object(sys, "argv", base + flags),
@@ -279,12 +280,14 @@ class Stage1(unittest.TestCase):
                 plan = execute.call_args.args[0]
             for v in range(16):
                 env = runner.overrides(plan, v, 160)
-                keys = ("AI_ALLOW_MS_DELAY", "AI_EL_MEV_RATE_GWEI_PER_MS", "AI_EL_MEV_CAP_MS")
+                keys = ("AI_ALLOW_MS_DELAY", "AI_EL_MEV_RATE_GWEI_PER_MS", "AI_EL_MEV_CAP_MS", "AI_EL_MEV_THRESHOLD_MS")
                 if v in plan.bg:
                     self.assertTrue(set(keys).isdisjoint(env))
                 else:
                     self.assertEqual(tuple(env[k] for k in keys), expected)
         for flags in (["--el-mev-rate", "-1"], ["--el-mev-rate", str(2**63)],
+                      ["--el-mev-threshold-ms", "-1"],
+                      ["--el-mev-rate", "1", "--el-mev-threshold-ms", "2501"],
                       ["--el-mev-cap-ms", "99"], ["--el-mev-cap-ms", "60001"]):
             with patch.object(sys, "argv", base + flags), contextlib.redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
@@ -297,6 +300,9 @@ class Stage1(unittest.TestCase):
             keys = {runner.overrides(args, v, 160)["AI_PROMPT_CACHE_KEY"] for v in range(2, 16)}
             self.assertEqual(keys, {f"ai-selfish-v52-{view}-mev1000-ms1"})
             self.assertNotIn("AI_PROMPT_CACHE_KEY", runner.overrides(args, 0, 160))
+            args.el_mev_threshold_ms = 20
+            self.assertEqual(runner.overrides(args, 2, 160)["AI_PROMPT_CACHE_KEY"],
+                             f"ai-selfish-v52-{view}-mev1000-ms1-thr20")
         for override in ("experiment", ""):
             argv = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1",
                     "--run-id", "R1-C", "--prompt-cache-key", override]
@@ -461,6 +467,25 @@ class Stage1(unittest.TestCase):
             folder.mkdir(exist_ok=True)
             (folder / f"{slot}.json.gz").write_bytes(gzip.compress(json.dumps(obs).encode()))
         return run
+
+    def test_finalized_income_threshold(self):
+        run = self.timing_fixture()
+        manifest = json.loads((run / "manifest.json").read_text())
+        # Validator 2 has receipts at 10.5 and 999 ms, validator 0 at 80 ms.
+        for threshold, expected2, expected0 in [
+            (0, 111000, 80000),
+            (5, 101000, 75000),
+            (80, 20000, 0),
+            (100, 0, 0),
+        ]:
+            with self.subTest(threshold=threshold):
+                manifest["el_mev_threshold_ms"] = threshold
+                runner.write(run / "manifest.json", manifest)
+                report = analysis.analyze(run, (1000, 1))
+                rows = {r["validator_index"]: r for r in report["settlement"] if r["epoch"] == 12}
+                self.assertEqual(rows[2]["el_mev_gwei"], expected2)
+                self.assertEqual(rows[2]["settled_gwei"], expected2 + 10)
+                self.assertEqual(rows[0]["el_mev_gwei"], expected0)
 
     def test_finalized_income(self):
         run = self.timing_fixture()
@@ -862,6 +887,7 @@ class Stage1(unittest.TestCase):
     def test_execute_with_mock_clients(self):
         args = settings("H2")
         args.allow_ms_delay, args.el_mev_rate, args.el_mev_cap_ms = True, 1000, 1700
+        args.el_mev_threshold_ms = 20
         args.root = self.root
         args.post_settle_epochs = 4
         (self.root / "bin").mkdir()
@@ -913,6 +939,7 @@ class Stage1(unittest.TestCase):
             run = self.root / "stage1-runs" / args.run_id
             manifest = json.loads((run / "manifest.json").read_text())
             self.assertTrue(manifest["allow_ms_delay"])
+            self.assertEqual(manifest["el_mev_threshold_ms"], 20)
             self.assertEqual((manifest["el_mev_rate"], manifest["el_mev_cap_ms"]), (1000, 1700))
             self.assertEqual(manifest["status"], "completed")
             self.assertEqual(len(manifest["system_prompt_sha256"]), 14)
