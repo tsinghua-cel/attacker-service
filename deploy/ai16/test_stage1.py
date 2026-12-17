@@ -164,8 +164,9 @@ class Stage1(unittest.TestCase):
             self.assertIn("10.186.18.61", manage.node_url(1))
             with self.assertRaises(ValueError):
                 manage.configure(self.root, stage1=True)
+            (self.root / "fresh").mkdir()
             runner.write(
-                self.root / "deployment.json",
+                self.root / "fresh/deployment.json",
                 {
                     "experiment": deploy.NETWORK,
                     "project": "stage1",
@@ -179,6 +180,142 @@ class Stage1(unittest.TestCase):
             os.environ["PREFIX"] = "test"
             manage.configure(self.root)
             self.assertEqual(manage.PREFIX, "test")
+
+    def test_cluster_options(self):
+        defaults = deploy.parse_args([])
+        self.assertEqual((defaults.root, defaults.network, defaults.prefix, defaults.subnet),
+                         (manage.LEGACY.with_name("attacker-ai16-stage1"), "attacker-ai16-stage1",
+                          "bfai16-stage1", "10.186.19.0/24"))
+        custom = deploy.parse_args(["--cluster", "a", "--root", str(self.root), "--network", "lab",
+                                    "--prefix", "node", "--env-dir", "custom"])
+        self.assertEqual((custom.root, custom.network, custom.prefix, custom.env_dir),
+                         (self.root, "lab", "node", Path("custom")))
+        alias = self.root / "alias"
+        alias.symlink_to(manage.LEGACY)
+        for key, values in {
+            "--cluster": ["", "-x", "A", "a/b", "x" * 17],
+            "--root": [manage.LEGACY, manage.LEGACY / "child", alias / "nested"],
+            "--network": [manage.LEGACY.name, manage.EGRESS, "--help"],
+            "--prefix": ["bfai16-20261210", manage.EGRESS, "bfai16-20261210-egress"],
+            "--subnet": ["10.186.18.0/24", "10.186.18.0/23", "10.186.19.0/25",
+                         "10.186.20.1/24", "::/24", "bad"],
+        }.items():
+            for value in values:
+                for extra in ([], ["--teardown"]):
+                    with self.subTest(key=key, value=value, extra=extra), contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit):
+                            deploy.parse_args([f"{key}={value}", *extra])
+
+    def make_cluster(self, name, address):
+        root = self.root / name
+        (root / "fresh").mkdir(parents=True)
+        runner.write(root / "fresh/deployment.json", dict(
+            root=str(root), project="stage1", experiment="lab-" + name,
+            prefix="nodes-" + name, subnet_prefix=address))
+        return root
+
+    def test_manifest_guards(self):
+        root = self.make_cluster("a", "10.186.20")
+        path = root / "fresh/deployment.json"
+        valid = json.loads(path.read_text())
+        for key, value in [("project", "other"), ("experiment", manage.LEGACY.name),
+                           ("experiment", manage.EGRESS), ("prefix", "bfai16-20261210"),
+                           ("subnet_prefix", "10.186.18"), ("root", str(self.root))]:
+            runner.write(path, {**valid, key: value})
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                manage.configure(root, stage1=True)
+        path.unlink()
+        runner.write(root / "deployment.json", valid)
+        with self.assertRaises(ValueError):
+            manage.configure(root, stage1=True)
+
+    def test_independent_management(self):
+        self.addCleanup(manage.configure)
+        a = self.make_cluster("a", "10.186.20")
+        b = self.make_cluster("b", "10.186.21")
+        with manage.cluster_lock(a), patch.object(manage, "docker", return_value="id-b") as docker:
+            with self.assertRaises(BlockingIOError):
+                manage.main(["--root", str(a), "stop"])
+            manage.main(["--root", str(b), "start"])
+            self.assertIn("label=experiment=lab-b", docker.call_args_list[0].args)
+            docker.assert_called_with("start", "id-b")
+        with patch.object(manage, "status") as status:
+            manage.main(["--root", str(a), "status"])
+            status.assert_called_once()
+            self.assertEqual(manage.NETWORK, "lab-a")
+
+    def test_reload_targets_owned_container_id(self):
+        self.addCleanup(manage.configure)
+        root = self.make_cluster("a", "10.186.20")
+        (root / "env").mkdir()
+        (root / "env/node-01.env").write_text("AI_STRATEGY=ai-selfish\n")
+        with (patch.object(manage, "docker", return_value="owned-id") as docker,
+              patch.object(manage, "wait"), contextlib.redirect_stdout(io.StringIO())):
+            manage.main(["--root", str(root), "reload", "--node", "1"])
+        query, stop, remove, start, connect = [c.args for c in docker.call_args_list]
+        self.assertIn("label=experiment=lab-a", query)
+        self.assertEqual(stop, ("stop", "-t", "10", "owned-id"))
+        self.assertEqual(remove, ("rm", "owned-id"))
+        self.assertIn("--name=nodes-a-attacker-01", start)
+        self.assertIn("--network=lab-a", start)
+        self.assertIn("--ip=10.186.20.141", start)
+        self.assertEqual(connect[-2:], (manage.EGRESS, "nodes-a-attacker-01"))
+
+    def test_interrupted_deployment_requires_root_label(self):
+        root = self.make_cluster("a", "10.186.20")
+        (root / "fresh/deployment.json").rename(root / "fresh/pending.json")
+        with self.assertRaises(ValueError):
+            manage.configure(root, stage1=True)
+        info = dict(Id="net-a", Name="lab-a", Labels={"experiment": "lab-a"},
+                    IPAM={"Config": [{"Subnet": "10.186.20.0/24"}]})
+        with patch.object(manage, "docker", return_value=json.dumps([info])) as docker:
+            with self.assertRaises(ValueError):
+                deploy.teardown(root)
+            docker.assert_called_once_with("network", "inspect", "lab-a")
+        info["Labels"]["stage1.root"] = str(root.resolve())
+        with patch.object(manage, "docker", side_effect=[json.dumps([info]), "", "net-a"]) as docker:
+            deploy.teardown(root)
+            docker.assert_called_with("network", "rm", "net-a")
+            self.assertTrue(root.exists())
+            with self.assertRaises(ValueError):
+                deploy.teardown(root)
+
+    def test_teardown_ownership_and_archive(self):
+        a = self.make_cluster("a", "10.186.20")
+        b = self.make_cluster("b", "10.186.21")
+        archive = self.root / "archive"
+        network = dict(Id="net-a", Name="lab-a", Labels={"experiment": "lab-a", "stage1.root": str(a.resolve())},
+                       IPAM={"Config": [{"Subnet": "10.186.20.0/24"}]})
+        containers = {"lab-a": "a1 a2", "lab-b": "b1", manage.LEGACY.name: "old", manage.EGRESS: "egress"}
+
+        def docker(*args):
+            if args[:2] == ("network", "inspect"):
+                return json.dumps([network])
+            if args[0] == "ps":
+                return containers[args[-1].split("=")[-1]]
+            return ""
+
+        with patch.object(manage, "docker", side_effect=docker) as calls:
+            with self.assertRaises(ValueError):
+                deploy.teardown(a, network="lab-b")
+            with self.assertRaises(ValueError):
+                deploy.teardown(a, archive_to=manage.LEGACY / "archive")
+            calls.assert_not_called()
+            network["Labels"]["experiment"] = "lab-b"
+            with self.assertRaises(ValueError):
+                deploy.teardown(a)
+            self.assertEqual(calls.call_count, 1)
+            network["Labels"]["experiment"] = "lab-a"
+            deploy.main(["--teardown", "--root", str(a), "--archive-to", str(archive)])
+            self.assertEqual([c.args for c in calls.call_args_list[1:]], [
+                ("network", "inspect", "lab-a"),
+                ("ps", "-aq", "--no-trunc", "--filter", "label=experiment=lab-a"),
+                ("stop", "-t", "10", "a1", "a2"), ("rm", "a1", "a2"), ("network", "rm", "net-a")])
+        self.assertFalse(a.exists())
+        with self.assertRaises(ValueError):
+            manage.configure(archive, stage1=True)
+        for root in (archive, b):
+            self.assertTrue((root / "fresh/deployment.json").is_file())
 
     def test_all_scenarios(self):
         for scenario in runner.SCENARIOS:
@@ -678,6 +815,39 @@ class Stage1(unittest.TestCase):
             (old / "env/node-01.env").read_text(), "AI_API_KEY=sample-secret\nAI_MODEL=fixture\n"
         )
 
+        self.addCleanup(manage.configure)
+        calls.clear()
+        def launch(name):
+            subnet = "10.186.20" if name == "a" else "10.186.21"
+            deploy.main(["--binary", str(binary), "--cluster", name, "--subnet", subnet + ".0/24"])
+
+        with (
+            patch.multiple(deploy, LEGACY=old, REFERENCE=ref),
+            patch.multiple(base, docker=docker, rpc=lambda *a: {"enode": "enode://key@ip"}),
+            contextlib.redirect_stdout(io.StringIO()),
+            runner.ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            list(pool.map(launch, ["a", "b"]))
+        for name, subnet in [("a", "10.186.20"), ("b", "10.186.21")]:
+            network = "attacker-ai16-stage1-" + name
+            prefix = "bfai16-stage1-" + name
+            root = old.with_name(network).resolve()
+            self.assertTrue((root / "logs").is_dir())
+            self.assertTrue((root / "fresh/logs").is_dir())
+            self.assertIn(subnet + ".0/24", (root / "env/node-01.env").read_text())
+            with patch.dict(os.environ, NETWORK=manage.EGRESS, PREFIX="other", SUBNET_PREFIX="10.186.18"):
+                manage.configure(root, stage1=True)
+            self.assertEqual((manage.ROOT, manage.NETWORK, manage.PREFIX), (root, network, prefix))
+            self.assertEqual(manage.service_url(1), f"http://{subnet}.141:19100")
+            self.assertEqual(manage.node_url(16), f"http://{subnet}.76:3500")
+            jobs = [c for c in calls if c.startswith("run -d") and f"--network={network} " in c]
+            self.assertEqual(len(jobs), 65)
+            for job in jobs:
+                self.assertIn("--name=" + prefix + "-", job)
+                self.assertIn("--ip=" + subnet + ".", job)
+                self.assertIn("--label=experiment=" + network, job)
+                self.assertIn(str(root) + "/", job)
+
     def reward_api(self, path, body=None):
         if path.startswith("beacon/headers/"):
             slot = int(path.split("/")[-1])
@@ -938,6 +1108,8 @@ class Stage1(unittest.TestCase):
             self.assertEqual(len(posted), 2)
             run = self.root / "stage1-runs" / args.run_id
             manifest = json.loads((run / "manifest.json").read_text())
+            self.assertEqual((manifest["network"], manifest["prefix"], manifest["subnet_prefix"]),
+                             (manage.NETWORK, manage.PREFIX, manage.SUBNET_PREFIX))
             self.assertTrue(manifest["allow_ms_delay"])
             self.assertEqual(manifest["el_mev_threshold_ms"], 20)
             self.assertEqual((manifest["el_mev_rate"], manifest["el_mev_cap_ms"]), (1000, 1700))

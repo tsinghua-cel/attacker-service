@@ -2,7 +2,6 @@
 """Run one Stage 1 scenario or a JSON schedule on the isolated Docker host."""
 
 import argparse
-import fcntl
 import gzip
 import hashlib
 import json
@@ -358,6 +357,9 @@ def execute(args):
     manifest = dict(
         vars(args),
         root=str(args.root),
+        network=manage.NETWORK,
+        prefix=manage.PREFIX,
+        subnet_prefix=manage.SUBNET_PREFIX,
         schedule=None,
         agent_ids=agents,
         background_ids=args.bg,
@@ -485,6 +487,10 @@ def rescan_settle(root, run_id):
         raise ValueError("valid run_id required")
     run = root / "stage1-runs" / run_id
     manifest = json.loads((run / "manifest.json").read_text())
+    for field, value in (("network", manage.NETWORK), ("prefix", manage.PREFIX),
+                         ("subnet_prefix", manage.SUBNET_PREFIX)):
+        if manifest.get(field, value) != value:
+            raise ValueError("Run belongs to another cluster")
     summary = json.loads((run / "chain_summary.json").read_text())
     # Capture writes these together, even if interrupted before status changed to settling.
     capture_fields = {"local_blocks", "duty_count", "missing_snapshots"}
@@ -549,9 +555,8 @@ def main():
     if rescan is not None and (args.schedule or args.run_id or args.scenario or args.pair_id):
         parser.error("--rescan-settle cannot be combined with a schedule or new run")
     jobs = list(plans(args)) if rescan is None else []
-    manage.configure(args.root, stage1=True)
-    with (args.root / ".stage1.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with manage.cluster_lock(args.root):
+        manage.configure(args.root, stage1=True)
         if rescan is not None:
             rescan_settle(args.root, rescan)
         for job in jobs:

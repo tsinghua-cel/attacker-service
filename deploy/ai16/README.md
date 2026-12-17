@@ -128,6 +128,21 @@ python3 manage.py status
 
 `manage.py` 优先使用环境中的 `AI16_ROOT`、`NETWORK`、`PREFIX`、`SUBNET_PREFIX`，再读取部署目录的 `fresh/deployment.json` 或 `deployment.json`。没有这些配置时仍管理 20261210 部署。单独对 Stage 1 执行 `manage.py reload` 会回到只采集模式。每次运行使用新的服务进程和日志目录，保留链的连续状态。模型、密钥、端点在 Stage 1 的 `env/node-XX.env` 中配置。不要把这些文件复制到结果归档中。
 
+### 同宿主机并行部署
+
+每个集群使用独立的目录、Docker 网络、容器名前缀和未占用的 IPv4 /24 子网。以下命令在仓库根目录执行。省略 `--cluster` 时沿用原来的单集群名称，省略 `--subnet` 时始终使用 `10.186.19.0/24`。
+
+```sh
+python3 deploy/ai16/stage1_deploy.py --cluster a --subnet 10.186.20.0/24 &
+python3 deploy/ai16/stage1_deploy.py --cluster b --subnet 10.186.21.0/24 &
+wait
+python3 deploy/ai16/manage.py --root /root/tscel/test-runs/attacker-ai16-stage1-a status
+```
+
+可用 `--root`、`--network`、`--prefix` 覆盖派生值，或用 `--env-dir` 指定包含 16 个节点环境文件的来源目录。`manage.py --root` 和 `stage1_run.py --root` 从所选目录的 `fresh/deployment.json` 读取集群信息，忽略环境中的网络覆盖值。同一目录的操作共用一把锁。
+
+实验结束后，在仓库根目录执行 `python3 deploy/ai16/stage1_deploy.py --teardown --cluster a` 可移除该集群的容器和内部网络，保留目录。自定义部署可仅用 `--root` 选择目录。若要腾出原路径供下次部署，请在拆除时加上 `--archive-to` 并指定父目录已存在的新路径。整个目录会一起移动，包含密钥和数据库，请勿对外分享。
+
 ### 单轮和排期
 
 等待链头同步且 16 个验证者全部活跃。运行脚本使用独立的 Stage 1 默认路径，并在重载前核对部署信息。下列命令会实际调用模型并应用有效决策。A、B 是从 0 开始的验证者编号，容器编号从 1 开始。

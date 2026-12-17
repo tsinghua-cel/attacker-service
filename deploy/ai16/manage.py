@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """Manage the fresh 16-node AI experiment on 1863 without changing env files."""
 import argparse
+from contextlib import contextmanager, nullcontext
+import fcntl
+import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import time
@@ -12,9 +16,62 @@ LEGACY = Path('/root/tscel/test-runs/attacker-ai16-20261210')
 EGRESS = 'attacker-ai16-20261210-egress'
 
 
+PROTECTED = {LEGACY.name, EGRESS, 'bfai16-20261210', 'bfai16-20261210-egress'}
+LEGACY_SUBNET = ipaddress.IPv4Network('10.186.18.0/24')
+
+
+def safe_root(path):
+    root = Path(path).resolve()
+    for protected in (LEGACY.resolve(), LEGACY.with_name(EGRESS).resolve()):
+        if root == protected or protected in root.parents or root in protected.parents:
+            raise ValueError('Protected cluster path')
+    return root
+
+
+def validate_cluster(network, prefix, subnet):
+    for name in (network, prefix):
+        if not isinstance(name, str) or not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_.-]*', name) or name in PROTECTED:
+            raise ValueError('Invalid or protected network or prefix')
+    block = ipaddress.IPv4Network(subnet, strict=True)
+    if block.prefixlen != 24 or block.overlaps(LEGACY_SUBNET) or str(block) != subnet:
+        raise ValueError('Expected a non-legacy IPv4 /24 subnet')
+
+
+@contextmanager
+def cluster_lock(root):
+    with open(safe_root(root) / '.stage1.lock', 'a', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def stage1_settings(root, *, pending=False):
+    root = safe_root(root)
+    if (root / 'fresh/torn-down').exists():
+        raise ValueError('Stage 1 cluster already removed')
+    manifest = root / 'fresh' / ('pending.json' if pending else 'deployment.json')
+    if not manifest.is_file() or manifest.resolve() != manifest:
+        raise ValueError('Stage 1 deployment manifest required')
+    config = json.loads(manifest.read_text())
+    if config.get('project') != 'stage1' or Path(config.get('root', root)).resolve() != root:
+        raise ValueError('Wrong project or deployment root')
+    network = config.get('experiment', config.get('network'))
+    if config.get('network', network) != network:
+        raise ValueError('Conflicting network names')
+    prefix = config.get('prefix')
+    subnet = config.get('subnet_prefix')
+    validate_cluster(network, prefix, f'{subnet}.0/24')
+    return network, prefix, subnet
+
+
 def configure(root=None, *, stage1=False):
     global ROOT, FRESH, NETWORK, PREFIX, SUBNET_PREFIX, PROJECT
     location = Path(root or os.environ.get('AI16_ROOT', LEGACY))
+    if stage1:
+        network, prefix, subnet = stage1_settings(location)
+        ROOT = location.resolve()
+        FRESH = ROOT / 'fresh'
+        NETWORK, PREFIX, SUBNET_PREFIX, PROJECT = network, prefix, subnet, 'stage1'
+        return
     manifest = location / 'fresh/deployment.json'
     if not manifest.exists():
         manifest = location / 'deployment.json'
@@ -29,10 +86,6 @@ def configure(root=None, *, stage1=False):
     PREFIX = setting('PREFIX', 'bfai16-20261210')
     SUBNET_PREFIX = setting('SUBNET_PREFIX', '10.186.18')
     PROJECT = config.get('project', 'fresh-20261210')
-    if stage1 and (ROOT.resolve() == LEGACY.resolve() or LEGACY.resolve() in ROOT.resolve().parents or
-                   (NETWORK, PREFIX, SUBNET_PREFIX, PROJECT) !=
-                   ('attacker-ai16-stage1', 'bfai16-stage1', '10.186.19', 'stage1')):
-        raise ValueError('Stage 1 deployment manifest required, check network overrides')
 
 
 configure()
@@ -64,9 +117,13 @@ def reload_service(i, overrides=None):
     settings.update(overrides)
     strategy=settings.get('AI_STRATEGY','ai')
     if strategy not in ('ai','ai-selfish'):raise ValueError('AI_STRATEGY must be ai or ai-selfish')
-    if PROJECT != 'stage1' or docker('ps', '-aq', '--filter', f'name=^/{name}$'):
-        docker('stop','-t','10',name)
-        docker('rm',name)
+    target = name
+    if PROJECT == 'stage1':
+        target = docker('ps', '-aq', '--no-trunc', '--filter', f'name=^/{re.escape(name)}$',
+                        '--filter', f'label=experiment={NETWORK}')
+    if target:
+        docker('stop','-t','10',target)
+        docker('rm',target)
     docker('run','-d',f'--name={name}',f'--network={NETWORK}',f'--ip={SUBNET_PREFIX}.{140+i}',
            f'--label=experiment={NETWORK}','--cpus=2','--memory=2g','--restart=unless-stopped',
            '--log-opt=max-size=10m','--log-opt=max-file=3',f'--env-file={env_file}', *options,
@@ -89,11 +146,25 @@ def status():
                      'warnings':o.get('warnings')})
     print(json.dumps(rows,indent=2));return rows
 
-if __name__=='__main__':
-    p=argparse.ArgumentParser();p.add_argument('action',choices=['reload','status','stop','start']);p.add_argument('--node',type=int,choices=range(1,17));args=p.parse_args()
+def main(argv=None):
+    p=argparse.ArgumentParser();p.add_argument('action',choices=['reload','status','stop','start']);p.add_argument('--node',type=int,choices=range(1,17))
+    p.add_argument('--root', type=Path)
+    args = p.parse_args(argv)
+    root = args.root or (ROOT if PROJECT == 'stage1' else None)
+    with cluster_lock(root) if root else nullcontext():
+        if root:
+            configure(root, stage1=True)
+        perform(args)
+
+
+def perform(args):
     if args.action=='reload':
         for i in ([args.node] if args.node else range(1,17)):reload_service(i)
     elif args.action=='status':status()
     else:
         ids=docker('ps','-aq','--filter',f'label=experiment={NETWORK}').split()
         if ids:docker(args.action,*ids)
+
+
+if __name__ == '__main__':
+    main()
