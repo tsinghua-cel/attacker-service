@@ -26,12 +26,20 @@ func allowMSDelay() bool {
 	return enabled
 }
 
+func blindMEV() bool {
+	enabled, _ := strconv.ParseBool(os.Getenv("AI_EL_MEV_BLIND"))
+	return enabled && slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0
+}
+
 func systemPrompt() string {
 	prompt := strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
 	if allowMSDelay() {
 		prompt += "\n- 本轮 available_actions 已启用 delayWithMilliSecond:N，可在列出的 Hook 相对等待 N 毫秒，覆盖默认动作说明。"
 	}
-	if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
+	if blindMEV() {
+		prompt = strings.ReplaceAll(prompt, "，启用时追加 el_mev", "")
+		prompt = strings.ReplaceAll(prompt, "仅列共识变化", "列出收益变化")
+	} else if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
 		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 local_receipts.el_mev 之和）。"
 	}
 	return prompt

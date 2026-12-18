@@ -404,9 +404,10 @@ class Stage1(unittest.TestCase):
     def test_timing_cli(self):
         base = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1", "--run-id", "R1-C"]
         for flags, expected in [
-            ([], ("false", 0, 2500, 0)),
+            ([], ("false", 0, 2500, 0, "false")),
+            (["--el-mev-blind", "--el-mev-rate", "1000"], ("false", 1000, 2500, 0, "true")),
             (["--allow-ms-delay", "--el-mev-rate", "1000", "--el-mev-cap-ms", "100",
-              "--el-mev-threshold-ms", "100"], ("true", 1000, 100, 100)),
+              "--el-mev-threshold-ms", "100"], ("true", 1000, 100, 100, "false")),
         ]:
             with (
                 patch.object(sys, "argv", base + flags),
@@ -417,12 +418,13 @@ class Stage1(unittest.TestCase):
                 plan = execute.call_args.args[0]
             for v in range(16):
                 env = runner.overrides(plan, v, 160)
-                keys = ("AI_ALLOW_MS_DELAY", "AI_EL_MEV_RATE_GWEI_PER_MS", "AI_EL_MEV_CAP_MS", "AI_EL_MEV_THRESHOLD_MS")
+                keys = ("AI_ALLOW_MS_DELAY", "AI_EL_MEV_RATE_GWEI_PER_MS", "AI_EL_MEV_CAP_MS", "AI_EL_MEV_THRESHOLD_MS", "AI_EL_MEV_BLIND")
                 if v in plan.bg:
                     self.assertTrue(set(keys).isdisjoint(env))
                 else:
                     self.assertEqual(tuple(env[k] for k in keys), expected)
-        for flags in (["--el-mev-rate", "-1"], ["--el-mev-rate", str(2**63)],
+        for flags in (["--el-mev-blind"], ["--el-mev-blind", "--el-mev-rate", "0"],
+                      ["--el-mev-rate", "-1"], ["--el-mev-rate", str(2**63)],
                       ["--el-mev-threshold-ms", "-1"],
                       ["--el-mev-rate", "1", "--el-mev-threshold-ms", "2501"],
                       ["--el-mev-cap-ms", "99"], ["--el-mev-cap-ms", "60001"]):
@@ -1058,6 +1060,7 @@ class Stage1(unittest.TestCase):
         args = settings("H2")
         args.allow_ms_delay, args.el_mev_rate, args.el_mev_cap_ms = True, 1000, 1700
         args.el_mev_threshold_ms = 20
+        args.el_mev_blind = True
         args.root = self.root
         args.post_settle_epochs = 4
         (self.root / "bin").mkdir()
@@ -1111,6 +1114,9 @@ class Stage1(unittest.TestCase):
             self.assertEqual((manifest["network"], manifest["prefix"], manifest["subnet_prefix"]),
                              (manage.NETWORK, manage.PREFIX, manage.SUBNET_PREFIX))
             self.assertTrue(manifest["allow_ms_delay"])
+            self.assertTrue(manifest["el_mev_blind"])
+            self.assertTrue(manifest["prompt_cache_key"].endswith("-thr20-blind"))
+            self.assertNotIn("mev", manifest["prompt_cache_key"].lower())
             self.assertEqual(manifest["el_mev_threshold_ms"], 20)
             self.assertEqual((manifest["el_mev_rate"], manifest["el_mev_cap_ms"]), (1000, 1700))
             self.assertEqual(manifest["status"], "completed")

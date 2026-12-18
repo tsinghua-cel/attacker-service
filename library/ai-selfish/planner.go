@@ -106,8 +106,6 @@ func compactObservation(obs observationInput, view string, self int, history []p
 		if i == 0 || slots[i-1].Slot != s.Slot-1 {
 			previous = nil
 		}
-		input.addSlotRewards(&entry, current, previous, s.Slot%slotsPerEpoch == 0)
-		previous = current
 		hasReceipt := false
 		for _, b := range s.Blocks {
 			if b.canonical() && s.Slot <= input.Current && b.Root != "" {
@@ -124,6 +122,11 @@ func compactObservation(obs observationInput, view string, self int, history []p
 			}
 			entry.Blocks = append(entry.Blocks, labels.block(b))
 		}
+		input.addSlotRewards(&entry, current, previous, s.Slot%slotsPerEpoch == 0, mev)
+		if mev != nil {
+			clear(mev.slotCredits)
+		}
+		previous = current
 		if hasReceipt {
 			quality.ReceiptSlots++
 		}
@@ -180,7 +183,7 @@ func compactNetwork(network map[string]any, mev *mevCredits) (json.RawMessage, e
 			rules["constants"] = filtered
 		}
 		if mev != nil {
-			includeMEVRules(rules)
+			mev.includeMEVRules(rules)
 		}
 		// The protocol describes accumulation, scope and null amounts once.
 		for _, key := range []string{"aggregation", "amount_encoding", "estimate_scope", "operating_cost_gwei", "execution_fees_gwei"} {

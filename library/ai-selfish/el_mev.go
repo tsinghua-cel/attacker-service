@@ -14,6 +14,8 @@ type proposerEpoch struct {
 // and marks the canonical branch against the latest observation's head.
 type mevCredits struct {
 	rate, capMS, thresholdMS, slotsPerEpoch int64
+	blind                                   bool
+	slotCredits                             map[int64]*big.Int
 	totals                                  map[proposerEpoch]*big.Int
 }
 
@@ -27,6 +29,7 @@ func newMEVCredits(slots int64) *mevCredits {
 		capMS = 2500
 	}
 	return &mevCredits{
+		blind: blindMEV(), slotCredits: make(map[int64]*big.Int),
 		rate:          rate,
 		capMS:         capMS,
 		thresholdMS:   slotSetting("AI_EL_MEV_THRESHOLD_MS"),
@@ -35,13 +38,17 @@ func newMEVCredits(slots int64) *mevCredits {
 	}
 }
 
-func includeMEVRules(rules map[string]interface{}) {
+func (m *mevCredits) includeMEVRules(rules map[string]interface{}) {
 	for _, key := range []string{"excludes", "excluded_or_unavailable"} {
 		if items, ok := rules[key].([]interface{}); ok {
 			rules[key] = slices.DeleteFunc(items, func(item interface{}) bool {
 				return item == "execution-layer fees/MEV" || item == "execution fees/MEV"
 			})
 		}
+	}
+	if m.blind {
+		delete(rules, "el_mev_semantics")
+		return
 	}
 	rules["el_mev_semantics"] = "el_mev sums known canonical local_receipts.el_mev in this window by epoch and proposer; orphans earn 0. Income depends on timing and network conditions; no fixed formula is assumed."
 }
@@ -71,22 +78,25 @@ func (m *mevCredits) creditBlock(slot int64, b observedBlock) any {
 			m.totals[key] = new(big.Int)
 		}
 		m.totals[key].Add(m.totals[key], income)
+		if m.blind && income.Sign() != 0 {
+			if m.slotCredits[proposer] == nil {
+				m.slotCredits[proposer] = new(big.Int)
+			}
+			m.slotCredits[proposer].Add(m.slotCredits[proposer], income)
+		}
 	}
 	return income.String()
 }
 
-func (m *mevCredits) addToEstimate(epoch, id int64, estimate *string) (string, *string) {
-	credit := m.totals[proposerEpoch{epoch, id}]
-	if credit == nil {
-		return "0", estimate
+// Keep unknown amounts unknown and leave the raw consensus baseline intact.
+func addCredit(base *string, credit *big.Int) *string {
+	if base == nil || credit == nil {
+		return base
 	}
-	if estimate == nil {
-		return credit.String(), nil
-	}
-	cl, ok := new(big.Int).SetString(*estimate, 10)
+	n, ok := new(big.Int).SetString(*base, 10)
 	if !ok {
-		return credit.String(), nil
+		return nil
 	}
-	total := cl.Add(cl, credit).String()
-	return credit.String(), &total
+	total := n.Add(n, credit).String()
+	return &total
 }

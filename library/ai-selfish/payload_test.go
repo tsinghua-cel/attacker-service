@@ -498,3 +498,126 @@ func TestForkOrderAndExternalCollisions(t *testing.T) {
 		t.Fatal(labels)
 	}
 }
+
+func TestBlindMEVWireAndRewards(t *testing.T) {
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "1000")
+	t.Setenv("AI_EL_MEV_CAP_MS", "2500")
+	t.Setenv("AI_EL_MEV_THRESHOLD_MS", "400")
+	t.Setenv("AI_ALLOW_MS_DELAY", "true")
+	obs, history := payloadFixture(t, 191)
+	var slots []observedSlot
+	if err := json.Unmarshal(obs.Recent, &slots); err != nil {
+		t.Fatal(err)
+	}
+	for i := range slots {
+		b := &slots[i].Blocks[0]
+		switch i % 16 {
+		case 0, 2:
+			b.Receipt.MS = float64(1620)
+		case 1:
+			b.Receipt.MS = float64(120)
+		}
+		if i%16 == 2 {
+			*b.Canonical = false
+		}
+	}
+	obs.Recent = fixtureJSON(t, slots)
+	original := fixtureJSON(t, obs)
+	for _, tc := range []struct {
+		flag, view string
+		self       int
+	}{{"true", "all", 0}, {"1", "self_only", 0}, {"true", "self_only", 1}} {
+		t.Setenv("AI_EL_MEV_BLIND", tc.flag)
+		in, err := compactObservation(obs, tc.view, tc.self, history)
+		if err != nil {
+			t.Fatal(err)
+		}
+		system, user, _, err := in.messages()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := compatible.Config{PromptCacheKey: "ai-selfish-v52-all-rate1000-ms1-thr400-blind"}
+		body, err := cfg.RequestBody(system, user)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, msg := range []string{system, string(user), string(body)} {
+			lower := strings.ToLower(msg)
+			if strings.Contains(lower, "mev") || strings.Contains(lower, "income depends on timing") {
+				t.Fatal("blind request disclosed reward mechanism")
+			}
+		}
+		if in.PrevEpochEarnings != nil || len(in.EpochEarnings) != 2 || len(in.LocalReceipts.Columns) != 5 ||
+			!strings.Contains(system, `"epoch_earnings":["v","bal","duty_slot","duty_state","flags","prop","sync","att_prov","est"]`) {
+			t.Fatal("unexpected blind schema")
+		}
+		for _, r := range in.LocalReceipts.Rows {
+			if len(r) != 5 {
+				t.Fatal(r)
+			}
+		}
+		wantProp := func(id int64) int64 {
+			prop := 351134 + id
+			if id == 0 {
+				prop += 1220000
+			}
+			return prop
+		}
+		for _, table := range in.EpochEarnings {
+			if tc.view == "self_only" && len(table.Rows) != 1 {
+				t.Fatal("peer earnings")
+			}
+			for _, r := range table.Rows {
+				id := r[0].(int64)
+				if len(r) != 9 || r[5] != wantProp(id) || r[8] != wantProp(id)-2784*16+89261 || (tc.view == "self_only" && id != int64(tc.self)) {
+					t.Fatal(table.Epoch, r)
+				}
+			}
+		}
+		for _, blocks := range [][]modelSlot{in.PrevEpochBlocks, in.CurEpochBlocks} {
+			if len(blocks) != 16 {
+				t.Fatal(len(blocks))
+			}
+			for _, s := range blocks {
+				if tc.view == "self_only" {
+					if s.Rewards != nil {
+						t.Fatal("shared peer rewards")
+					}
+					continue
+				}
+				id := s.Slot % 16
+				if s.Rewards == nil || len(s.Rewards.Prop) != 1 || s.Rewards.Prop[0][0] != id || s.Rewards.Prop[0][1] != wantProp(id) {
+					t.Fatal(s.Slot, s.Rewards)
+				}
+			}
+		}
+		if tc.view == "self_only" {
+			count := 0
+			for _, r := range in.SelfSlotRewards {
+				if r[1] != nil {
+					count++
+					if r[0].(int64)%16 != int64(tc.self) || r[1] != wantProp(int64(tc.self)) {
+						t.Fatal(r)
+					}
+				}
+			}
+			if count != 2 {
+				t.Fatal(count)
+			}
+		}
+	}
+	if !bytes.Equal(original, fixtureJSON(t, obs)) {
+		t.Fatal("modified observation")
+	}
+	t.Setenv("AI_EL_MEV_BLIND", "false")
+	in, err := compactObservation(obs, "all", 0, history)
+	if err != nil || in.LocalReceipts.Rows[0][5] != "1220000" || in.CurEpochBlocks[0].Rewards.Prop[0][1] != int64(351134) || !strings.Contains(string(in.Network), "el_mev_semantics") {
+		t.Fatal("explicit mode changed", err)
+	}
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "0")
+	baseline := systemPrompt()
+	t.Setenv("AI_EL_MEV_BLIND", "true")
+	if systemPrompt() != baseline {
+		t.Fatal("blind changed disabled mode")
+	}
+}

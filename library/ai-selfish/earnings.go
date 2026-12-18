@@ -174,7 +174,7 @@ func (d syncDeltas) compact() any {
 	return d.first
 }
 
-func (in *decisionInput) addSlotRewards(entry *modelSlot, current, previous rewardSnapshot, reset bool) {
+func (in *decisionInput) addSlotRewards(entry *modelSlot, current, previous rewardSnapshot, reset bool, mev *mevCredits) {
 	var rewards slotRewards
 	var syncs syncDeltas
 	for _, id := range slices.Sorted(maps.Keys(current)) {
@@ -186,6 +186,9 @@ func (in *decisionInput) addSlotRewards(entry *modelSlot, current, previous rewa
 			prev = rewardState{prop: &zero, sync: &zero, flags: "---", state: "not_due"}
 		} else if !ok {
 			continue
+		}
+		if mev != nil && mev.blind {
+			v.prop = addCredit(v.prop, mev.slotCredits[id])
 		}
 		prop := creditDelta(v.prop, prev.prop)
 		if prop == int64(0) {
@@ -221,7 +224,7 @@ func (in *decisionInput) addSlotRewards(entry *modelSlot, current, previous rewa
 // All epochs in a request use the same columns, advertised once in network.
 func earningsColumns(mev *mevCredits) []string {
 	columns := []string{"v", "bal", "duty_slot", "duty_state", "flags", "prop", "sync", "att_prov"}
-	if mev != nil {
+	if mev != nil && !mev.blind {
 		columns = append(columns, "el_mev")
 	}
 	columns = append(columns, "est")
@@ -263,12 +266,22 @@ func epochTables(slots []observedSlot, slotsPerEpoch int64, mev *mevCredits, vie
 			if err != nil || id < 0 || (view == "self_only" && id != int64(self)) {
 				continue
 			}
-			row := []any{id, amount(v.Balance), v.Duty, dutyState(v.State), v.flags(), amount(v.Credits.Proposer), amount(v.Credits.Sync), amount(v.Attestation.Net)}
-			est := v.Estimate
+			prop, est := v.Credits.Proposer, v.Estimate
+			var credit *big.Int
 			if mev != nil {
-				var credit string
-				credit, est = mev.addToEstimate(epoch, id, est)
-				row = append(row, amount(&credit))
+				credit = mev.totals[proposerEpoch{epoch, id}]
+				est = addCredit(est, credit)
+				if mev.blind {
+					prop = addCredit(prop, credit)
+				}
+			}
+			row := []any{id, amount(v.Balance), v.Duty, dutyState(v.State), v.flags(), amount(prop), amount(v.Credits.Sync), amount(v.Attestation.Net)}
+			if mev != nil && !mev.blind {
+				if credit == nil {
+					credit = new(big.Int)
+				}
+				value := credit.String()
+				row = append(row, amount(&value))
 			}
 			table.Rows = append(table.Rows, append(row, amount(est)))
 			if v.Unavailable != "" || v.CreditUnavailable != "" {

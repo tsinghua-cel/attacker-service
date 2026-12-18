@@ -192,7 +192,7 @@ type receiptTable struct {
 
 func receiptColumns(mev *mevCredits) []string {
 	columns := []string{"slot", "id", "proposer", "ms", "src"}
-	if mev != nil {
+	if mev != nil && !mev.blind {
 		columns = append(columns, "el_mev")
 	}
 	return columns
@@ -218,7 +218,9 @@ func (in *decisionInput) addReceipt(slot int64, b observedBlock, mev *mevCredits
 		if in.RewardView == "all" || proposer == int64(in.Self) {
 			credit = mev.creditBlock(slot, b)
 		}
-		row = append(row, credit)
+		if !mev.blind {
+			row = append(row, credit)
+		}
 	}
 	in.LocalReceipts.Rows = append(in.LocalReceipts.Rows, row)
 	return ms != nil

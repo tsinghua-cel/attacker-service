@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -213,6 +214,17 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			status.Error = "input serialization failed"
 			telemetry.SetAIStatus(status)
 			continue
+		}
+		if blindMEV() {
+			// Check the complete envelope, including custom cache keys and free-form warnings.
+			body, err := cfg.RequestBody(system, user)
+			wire := strings.ToLower(string(body))
+			if err != nil || strings.Contains(wire, "mev") || strings.Contains(wire, "income depends on timing") {
+				status.State = "error"
+				status.Error = "blind request failed disclosure check"
+				telemetry.SetAIStatus(status)
+				continue
+			}
 		}
 		targets[start] = true
 		for slot := range targets {
