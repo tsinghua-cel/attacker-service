@@ -104,6 +104,14 @@ func GetFunctionAction(backend types.ServiceBackend, actions string) (ActionDo, 
 			}
 			return r
 		}, nil
+	case "waitForBlockMS":
+		if len(actionList) != 1 || strings.Count(actions, ":") != 1 || len(params) != 1 || params[0] < 0 {
+			return nil, errors.New("waitForBlockMS requires one non-negative integer")
+		}
+		wait := strconv.Itoa(params[0])
+		return func(types.ServiceBackend, int64, string, ...interface{}) plugins.PluginResponse {
+			return plugins.PluginResponse{Cmd: types.CMD_CONTINUE, Result: wait}
+		}, nil
 	case "addAttestToPool":
 		return func(backend types.ServiceBackend, slot int64, pubkey string, params ...interface{}) plugins.PluginResponse {
 			var attestation *ethpb.Attestation

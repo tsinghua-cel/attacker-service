@@ -49,3 +49,12 @@ func (s *AdminAPI) ReportBlockReceipt(receipt types.BlockReceipt) (bool, error) 
 	err := backend.RecordBlockReceipt(receipt)
 	return err == nil, err
 }
+
+func (s *AdminAPI) ReportAttestationEvent(ev types.AttestationEvent) (bool, error) {
+	backend, ok := s.b.(types.AIObservationBackend)
+	if !ok {
+		return false, fmt.Errorf("attestation backend unavailable")
+	}
+	err := backend.RecordAttestationEvent(ev)
+	return err == nil, err
+}

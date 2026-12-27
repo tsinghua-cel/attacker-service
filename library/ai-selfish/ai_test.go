@@ -119,3 +119,72 @@ func TestMillisecondHooksAndExecutor(t *testing.T) {
 		}
 	}
 }
+
+func TestAttestWaitOptIn(t *testing.T) {
+	t.Setenv("AI_ALLOW_ATTEST_GET_DATA", "false")
+	t.Setenv("AI_ATTESTER_MODE", "auto")
+	t.Setenv("AI_EL_MEV_BLIND", "true")
+	t.Setenv("AI_EL_MEV_RATE_GWEI_PER_MS", "100")
+	in := testInput()
+	in.TargetDuty.Roles = []string{"attester"}
+	parse := func(action string) error {
+		_, err := parseStrategy(testResponse(map[string]string{"AttestBeforeGetData": action}), in)
+		return err
+	}
+	if parse("waitForBlockMS:0") == nil || actionCatalog(12)["waitForBlockMS"] != nil || strings.Contains(systemPrompt(), "waitForBlockMS") {
+		t.Fatal("wait exposed by default")
+	}
+	t.Setenv("AI_ALLOW_ATTEST_GET_DATA", "true")
+	if !slices.Equal(allowedHooks(true)["AttestBeforeGetData"], []string{"null", "waitForBlockMS"}) {
+		t.Fatal("unexpected wait actions")
+	}
+	system, user, _, err := in.messages()
+	wire := strings.ToLower(system + string(user))
+	if err != nil || strings.Contains(wire, "mev") || strings.Contains(wire, "income depends on timing") || !strings.Contains(system, "waitForBlockMS:N") || !strings.Contains(system, `"max":3500`) {
+		t.Fatal("invalid blind prompt", err)
+	}
+	for _, action := range []string{"null", "waitForBlockMS:0", "waitForBlockMS:3500"} {
+		if err := parse(action); err != nil {
+			t.Fatal(action, err)
+		}
+	}
+	for _, action := range []string{"return", "delayWithSecond:1", "waitForBlockMS", "waitForBlockMS:-1", "waitForBlockMS:01", "waitForBlockMS:1:2", "waitForBlockMS:3501"} {
+		if parse(action) == nil {
+			t.Fatal(action)
+		}
+	}
+	for _, roles := range [][]string{nil, {"proposer"}} {
+		in.TargetDuty.Roles = roles
+		if parse("waitForBlockMS:1") == nil {
+			t.Fatal("accepted wait without attester duty")
+		}
+	}
+}
+
+func TestDefaultDutyModes(t *testing.T) {
+	t.Setenv("AI_ALLOW_ATTEST_GET_DATA", "true")
+	chain := types.ChainBaseInfo{SecondsPerSlot: 6}
+	both := types.AIDuty{Slot: 40, Roles: []string{"attester", "proposer"}}
+	for _, tc := range []struct{ proposer, attester, active string }{
+		{"auto", "default", "proposer"}, {"default", "auto", "attester"}, {"default", "default", ""},
+	} {
+		t.Setenv("AI_PROPOSER_MODE", tc.proposer)
+		t.Setenv("AI_ATTESTER_MODE", tc.attester)
+		in := testInput()
+		in.TargetDuty = both
+		hooks := dutyCatalog(nil, both)["hooks"].(map[string]bool)
+		for hook, role := range map[string]string{"BlockBeforeSign": "proposer", "AttestBeforeSign": "attester", "AttestBeforeGetData": "attester"} {
+			_, err := parseStrategy(testResponse(map[string]string{hook: "null"}), in)
+			if hooks[hook] != (role == tc.active) || (err == nil) != hooks[hook] {
+				t.Fatal(tc, hook, hooks, err)
+			}
+		}
+		for _, duty := range []types.AIDuty{both, {Slot: 40, Roles: []string{"attester"}}, {Slot: 40, Roles: []string{"proposer"}}} {
+			schedule := types.AISchedule{Opportunities: []types.AIDuty{duty}}
+			got, ok := selectDuty(schedule, 37, 3, nil, chain, time.Unix(222, 0))
+			if ok != slices.Contains(duty.Roles, tc.active) || (ok && !slices.Equal(got.Roles, []string{tc.active})) {
+				t.Fatal(tc, duty, got, ok)
+			}
+		}
+	}
+}

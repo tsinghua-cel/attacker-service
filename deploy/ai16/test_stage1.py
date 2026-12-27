@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import os
@@ -31,6 +32,9 @@ def settings(scenario="B2"):
         block_delay_ms=1500,
         timeout=15,
         lead_slots=3,
+        allow_attest_wait=False,
+        proposer_mode="auto",
+        attester_mode="auto",
     )
 
 
@@ -432,6 +436,44 @@ class Stage1(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     runner.main()
 
+    def test_joint_experiment_cli(self):
+        base = ["stage1_run.py", "--root", str(self.root), "--scenario", "C", "--pair-id", "R1",
+                "--run-id", "R1-C", "--allow-attest-wait"]
+        for pm in ("auto", "default"):
+            for am in ("auto", "default"):
+                argv = base + ["--proposer-mode", pm, "--attester-mode", am]
+                with (patch.object(sys, "argv", argv), patch.object(manage, "configure"),
+                      patch.object(runner, "execute") as execute):
+                    runner.main()
+                args = execute.call_args.args[0]
+                for v in range(16):
+                    env = runner.overrides(args, v, 160)
+                    self.assertEqual(env["AI_ALLOW_ATTEST_GET_DATA"], "true")
+                    self.assertEqual((env["AI_PROPOSER_MODE"], env["AI_ATTESTER_MODE"]), (pm, am))
+                    self.assertEqual(env["AI_DATA_DIR"], "/data/ai/R1-C")
+                    if v in args.bg or pm == am == "default":
+                        self.assertEqual((env["AI_MODEL"], env["LLM_MODEL"]), ("", ""))
+                    else:
+                        self.assertNotIn("AI_MODEL", env)
+                    if v not in args.bg:
+                        self.assertTrue(env["AI_PROMPT_CACHE_KEY"].endswith(f"-aw1-pm{pm}-am{am}"))
+                args.prompt_cache_key = "manual"
+                self.assertEqual(runner.overrides(args, 2, 160)["AI_PROMPT_CACHE_KEY"], "manual")
+
+    def test_filtered_round_archive(self):
+        run = self.root / "partial"
+        run.mkdir()
+        manifest = dict(agent_ids=[2, 3], proposer_mode="auto", attester_mode="default", status="completed")
+        with patch.object(manage, "FRESH", self.root / "fresh"):
+            path = runner.data_path(run, 2)
+            path.mkdir(parents=True)
+            log = {"request": {"messages": [{"content": "test"}]}}
+            (path / "agent-rounds.jsonl").write_text(json.dumps(log) + "\n")
+            runner.finish_archive(run, manifest, dict(duty_count=512, missing_snapshots={}))
+        self.assertEqual(manifest["missing_round_logs"], [])
+        self.assertEqual(manifest["status"], "completed")
+        self.assertEqual(list(manifest["system_prompt_sha256"]), [2])
+
     def test_prompt_cache_key(self):
         for scenario, view in (("B2", "all"), ("H2", "self_only")):
             args = settings(scenario)
@@ -819,9 +861,13 @@ class Stage1(unittest.TestCase):
 
         self.addCleanup(manage.configure)
         calls.clear()
+        beacon_binary = self.root / "beacon-patched"
+        beacon_binary.write_text("patched")
+
         def launch(name):
             subnet = "10.186.20" if name == "a" else "10.186.21"
-            deploy.main(["--binary", str(binary), "--cluster", name, "--subnet", subnet + ".0/24"])
+            flags = ["--beacon-binary", str(beacon_binary)] if name == "a" else []
+            deploy.main(["--binary", str(binary), "--cluster", name, "--subnet", subnet + ".0/24", *flags])
 
         with (
             patch.multiple(deploy, LEGACY=old, REFERENCE=ref),
@@ -834,6 +880,7 @@ class Stage1(unittest.TestCase):
             network = "attacker-ai16-stage1-" + name
             prefix = "bfai16-stage1-" + name
             root = old.with_name(network).resolve()
+            self.assertEqual((root / "bin/beacon-chain").read_text(), "patched" if name == "a" else "legacy")
             self.assertTrue((root / "logs").is_dir())
             self.assertTrue((root / "fresh/logs").is_dir())
             self.assertIn(subnet + ".0/24", (root / "env/node-01.env").read_text())
@@ -1065,6 +1112,7 @@ class Stage1(unittest.TestCase):
         args.post_settle_epochs = 4
         (self.root / "bin").mkdir()
         (self.root / "bin/attacker").write_bytes(b"test")
+        (self.root / "bin/beacon-chain").write_bytes(b"beacon")
         posted = []
 
         def beacon(path, node=1):
@@ -1085,7 +1133,7 @@ class Stage1(unittest.TestCase):
                 return "ok"
             if url.endswith("observation"):
                 return {"validator_index": v, "recent_slots": [{"slot": 200}]}
-            if v in args.bg:
+            if v in args.bg or args.proposer_mode == args.attester_mode == "default":
                 return {"state": "waiting_for_configuration"}
             return {"state": "waiting_for_window", "model": "fixture"}
 
@@ -1094,9 +1142,12 @@ class Stage1(unittest.TestCase):
             self.assertGreaterEqual(start, 232)
             self.assertEqual(end, start + 319)
             summary.update(duty_count=512, missing_snapshots={})
-            for v in range(2, 16):
+            for v in range(16):
                 path = runner.data_path(run, v)
                 path.mkdir(parents=True)
+                (path / "attestation-events.jsonl").write_text(json.dumps({"slot": start + v}) + "\n")
+                if v in args.bg or args.proposer_mode == args.attester_mode == "default":
+                    continue
                 log = {"request": {"messages": [{"content": "test"}]}}
                 (path / "agent-rounds.jsonl").write_text(json.dumps(log) + "\n")
 
@@ -1113,6 +1164,9 @@ class Stage1(unittest.TestCase):
             manifest = json.loads((run / "manifest.json").read_text())
             self.assertEqual((manifest["network"], manifest["prefix"], manifest["subnet_prefix"]),
                              (manage.NETWORK, manage.PREFIX, manage.SUBNET_PREFIX))
+            self.assertEqual(manifest["beacon_binary_sha256"], hashlib.sha256(b"beacon").hexdigest())
+            self.assertFalse(manifest["allow_attest_wait"])
+            self.assertEqual((manifest["proposer_mode"], manifest["attester_mode"]), ("auto", "auto"))
             self.assertTrue(manifest["allow_ms_delay"])
             self.assertTrue(manifest["el_mev_blind"])
             self.assertTrue(manifest["prompt_cache_key"].endswith("-thr20-blind"))
@@ -1124,3 +1178,18 @@ class Stage1(unittest.TestCase):
             self.assertEqual(len(list((run / "rounds").glob("*.jsonl"))), 14)
             with self.assertRaises(ValueError):
                 runner.execute(args)
+
+            args.run_id = "control"
+            args.proposer_mode = args.attester_mode = "default"
+            posted.clear()
+            runner.execute(args)
+            run = self.root / "stage1-runs/control"
+            manifest = json.loads((run / "manifest.json").read_text())
+            self.assertEqual(manifest["agent_ids"], list(range(2, 16)))
+            self.assertEqual(manifest["missing_round_logs"], [])
+            self.assertEqual(manifest["system_prompt_sha256"], {})
+            self.assertEqual(manifest["status"], "completed")
+            self.assertEqual(len(posted), 2)
+            for v in range(16):
+                ev = json.loads((run / "attestation_events" / f"{v}.jsonl").read_text())
+                self.assertEqual(ev["slot"], manifest["start_slot"] + v)

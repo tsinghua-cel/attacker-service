@@ -26,6 +26,13 @@ func allowMSDelay() bool {
 	return enabled
 }
 
+const maxAttestWaitMS = 3500
+
+func allowAttestWait() bool {
+	enabled, _ := strconv.ParseBool(os.Getenv("AI_ALLOW_ATTEST_GET_DATA"))
+	return enabled && os.Getenv("AI_ATTESTER_MODE") != "default"
+}
+
 func blindMEV() bool {
 	enabled, _ := strconv.ParseBool(os.Getenv("AI_EL_MEV_BLIND"))
 	return enabled && slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0
@@ -41,6 +48,9 @@ func systemPrompt() string {
 		prompt = strings.ReplaceAll(prompt, "仅列共识变化", "列出收益变化")
 	} else if slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0 {
 		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 local_receipts.el_mev 之和）。"
+	}
+	if allowAttestWait() {
+		prompt += "\n- 本轮已启用 AttestBeforeGetData（确定投票对象前执行）的 waitForBlockMS:N：在默认 1/3 槽截止后最多额外等块 N 毫秒（0..3500），当槽区块成为本地 head 时立即唤醒并采用最新链头；其余 Attest* Hook 仍在确定投票对象之后执行。"
 	}
 	return prompt
 }
@@ -119,12 +129,17 @@ var hookActions = map[string][]string{
 }
 
 func allowedHooks(ms bool) map[string][]string {
-	if !ms {
-		return hookActions
+	hooks := make(map[string][]string, len(hookActions)+1)
+	proposer := os.Getenv("AI_PROPOSER_MODE") != "default"
+	attester := os.Getenv("AI_ATTESTER_MODE") != "default"
+	if allowAttestWait() {
+		hooks[string(types.AttestBeforeGetData)] = []string{"null", "waitForBlockMS"}
 	}
-	hooks := make(map[string][]string, len(hookActions))
 	for hook, actions := range hookActions {
-		if slices.Contains(actions, "delayWithSecond") {
+		if (!proposer && strings.HasPrefix(hook, "Block")) || (!attester && strings.HasPrefix(hook, "Attest")) {
+			continue
+		}
+		if ms && slices.Contains(actions, "delayWithSecond") {
 			actions = append(slices.Clone(actions), "delayWithMilliSecond")
 		}
 		hooks[hook] = actions
@@ -142,13 +157,21 @@ func actionCatalog(maxDelay int64) map[string]any {
 	if ms {
 		catalog["delayWithMilliSecond"] = map[string]interface{}{"parameter": "N: integer milliseconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay * 1000}
 	}
+	if allowAttestWait() {
+		catalog["waitForBlockMS"] = map[string]any{"parameter": "N: maximum extra milliseconds after the default 1/3-slot deadline; wake immediately when the current slot block becomes head", "min": 0, "max": maxAttestWaitMS}
+	}
 	return catalog
+}
+
+func hasHookDuty(hook string, duty types.AIDuty) bool {
+	return strings.HasPrefix(hook, "Attest") && hasRole(duty.Roles, "attester") ||
+		strings.HasPrefix(hook, "Block") && hasRole(duty.Roles, "proposer")
 }
 
 func dutyCatalog(roots map[int64]string, duty types.AIDuty) map[string]any {
 	hooks := map[string]bool{}
-	for hook := range hookActions {
-		if strings.HasPrefix(hook, "Attest") && hasRole(duty.Roles, "attester") || strings.HasPrefix(hook, "Block") && hasRole(duty.Roles, "proposer") {
+	for hook := range allowedHooks(allowMSDelay()) {
+		if hasHookDuty(hook, duty) {
 			hooks[hook] = true
 		}
 	}
@@ -193,7 +216,7 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 	}
 	hooks := allowedHooks(allowMSDelay())
 	for hook, action := range rule.Actions {
-		if len(input.TargetDuty.Roles) > 0 && ((strings.HasPrefix(hook, "Attest") && !hasRole(input.TargetDuty.Roles, "attester")) || (strings.HasPrefix(hook, "Block") && !hasRole(input.TargetDuty.Roles, "proposer"))) {
+		if (len(input.TargetDuty.Roles) > 0 || hook == string(types.AttestBeforeGetData)) && !hasHookDuty(hook, input.TargetDuty) {
 			return types.Strategy{}, errors.New("hook has no corresponding target duty")
 		}
 
@@ -201,7 +224,7 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 		if !slices.Contains(hooks[hook], parts[0]) {
 			return types.Strategy{}, fmt.Errorf("unsupported hook/action pair: %s", hook)
 		}
-		delay := parts[0] == "delayWithSecond" || parts[0] == "delayWithMilliSecond"
+		delay := parts[0] == "delayWithSecond" || parts[0] == "delayWithMilliSecond" || parts[0] == "waitForBlockMS"
 		if delay || strings.HasPrefix(parts[0], "modify") {
 			if len(parts) != 2 {
 				return types.Strategy{}, errors.New("action requires one explicit integer parameter")
@@ -212,8 +235,11 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 			}
 			if delay {
 				limit := input.MaxDelay
-				if parts[0] == "delayWithMilliSecond" {
+				switch parts[0] {
+				case "delayWithMilliSecond":
 					limit *= 1000
+				case "waitForBlockMS":
+					limit = maxAttestWaitMS
 				}
 				if n > limit {
 					return types.Strategy{}, errors.New("delay exceeds advertised bound")

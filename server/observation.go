@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"time"
@@ -71,4 +72,17 @@ func (s *Server) SetAIStatus(status types.AIStatus) {
 	s.aiMu.Lock()
 	s.aiStatus = status
 	s.aiMu.Unlock()
+}
+
+func (s *Server) RecordAttestationEvent(ev types.AttestationEvent) error {
+	if ev.RequestedWaitMS > 0 || ev.UID != "" {
+		cmd := types.CMD_CONTINUE
+		s.RecordAIBehavior(types.AIBehavior{
+			Slot: int64(ev.Slot), UID: ev.UID, At: time.Unix(0, ev.SelectedAtUnixNano).UTC(),
+			Kind: "hook_returned", Hook: string(types.AttestBeforeGetData),
+			Action:     fmt.Sprintf("waitForBlockMS:%d", ev.RequestedWaitMS),
+			DurationMS: ev.ActualWaitMS, Command: &cmd, Outcome: ev.WakeReason,
+		})
+	}
+	return observation.AppendAttestationEvent(os.Getenv("AI_DATA_DIR"), ev)
 }

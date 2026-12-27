@@ -46,11 +46,13 @@ def copy_settings(source, destination, node, subnet=SUBNET):
             out.write(f"{key}={value}\n")
 
 
-def deploy(binary, *, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None):
+def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None):
     root = manage.safe_root(root or ROOT)
     manage.validate_cluster(network, prefix, subnet)
     if not binary.is_file():
         raise SystemExit("Pass the newly built Linux attacker executable with --binary")
+    if beacon_binary is not None and not beacon_binary.is_file():
+        raise SystemExit("Pass a beacon-chain executable with --beacon-binary")
     import deploy as clients
     import direct_base as base
 
@@ -58,7 +60,7 @@ def deploy(binary, *, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, 
     root.mkdir(mode=0o700, parents=True)
     cluster = base.Deployment(root / "fresh", root / "fresh-reference", network, prefix, subnet)
     with manage.cluster_lock(root):
-        prepare(cluster, binary, env_dir or LEGACY / "env")
+        prepare(cluster, binary, env_dir or LEGACY / "env", beacon_binary)
         # Preserve ownership for cleanup if startup fails before deployment.json is published.
         pending = cluster.root / "pending.json"
         pending.write_text(json.dumps(dict(project="stage1", root=str(root), experiment=network,
@@ -68,13 +70,15 @@ def deploy(binary, *, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, 
         pending.unlink()
 
 
-def prepare(cluster, binary, env_dir):
+def prepare(cluster, binary, env_dir, beacon_binary=None):
     root = cluster.root.parent
     for folder in (root / "logs", root / "bin", root / "env", cluster.ref, cluster.root / "bin", cluster.root / "logs"):
         folder.mkdir(parents=True)
-    for name in ("beacon-chain", "prysmctl", "attacker"):
+    binaries = {"beacon-chain": beacon_binary or LEGACY / "bin/beacon-chain",
+                "prysmctl": LEGACY / "bin/prysmctl", "attacker": binary}
+    for name, source in binaries.items():
         path = root / "bin" / name
-        shutil.copyfile(binary if name == "attacker" else LEGACY / "bin" / name, path)
+        shutil.copyfile(source, path)
         path.chmod(0o755)
         (cluster.root / "bin" / name).symlink_to(Path("../../bin") / name)
     for node in range(1, 17):
@@ -120,6 +124,7 @@ def teardown(root, *, network=None, prefix=None, subnet=None, archive_to=None):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, default=Path("build/bin/attacker"))
+    parser.add_argument("--beacon-binary", type=Path, default=LEGACY / "bin/beacon-chain")
     parser.add_argument("--cluster")
     parser.add_argument("--root", type=Path)
     parser.add_argument("--network")
@@ -158,7 +163,7 @@ def main(argv=None):
     if args.teardown:
         teardown(**settings, archive_to=args.archive_to)
     else:
-        deploy(args.binary, **settings, env_dir=args.env_dir)
+        deploy(args.binary, **settings, env_dir=args.env_dir, beacon_binary=args.beacon_binary)
 
 
 if __name__ == "__main__":

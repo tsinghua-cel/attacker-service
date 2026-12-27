@@ -1,12 +1,16 @@
 package apis
 
 import (
+	"encoding/json"
+	"strconv"
+	"strings"
+	"time"
+
 	ethpb "github.com/prysmaticlabs/prysm/v5/proto/prysm/v1alpha1"
 	log "github.com/sirupsen/logrus"
 	"github.com/tsinghua-cel/attacker-service/common"
 	"github.com/tsinghua-cel/attacker-service/strategy/slotstrategy"
 	"github.com/tsinghua-cel/attacker-service/types"
-	"time"
 )
 
 // AttestAPI offers and API for attestation operations.
@@ -40,6 +44,29 @@ func findMaxLevelStrategy(is []*slotstrategy.InternalSlotStrategy, slot int64) (
 	//	"find":      last.Slot.Compare(slot) == 0,
 	//}).Debug("find max level strategy for slot")
 	return last, last.Slot.Compare(slot) == 0
+}
+
+// BeforeGetData returns a plan. Only Prysm knows when the wait actually ends.
+func (s *AttestAPI) BeforeGetData(slot uint64) types.AttackerResponse {
+	st, ok := findMaxLevelStrategy(s.b.GetInternalSlotStrategy(), int64(slot))
+	if !ok {
+		return types.AttackerResponse{}
+	}
+	action := st.Actions[string(types.AttestBeforeGetData)]
+	if action == nil || (action.Name() != "return" && !strings.HasPrefix(action.Name(), "waitForBlockMS:")) {
+		return types.AttackerResponse{}
+	}
+	r := action.RunAction(s.b, int64(slot), "")
+	if r.Cmd == types.CMD_RETURN {
+		return types.AttackerResponse{Cmd: r.Cmd}
+	}
+	raw, _ := r.Result.(string)
+	wait, err := strconv.Atoi(raw)
+	if err != nil || wait < 0 {
+		return types.AttackerResponse{}
+	}
+	plan, _ := json.Marshal(map[string]any{"uid": st.UID, "max_wait_ms": wait})
+	return types.AttackerResponse{Cmd: r.Cmd, Result: string(plan)}
 }
 
 func (s *AttestAPI) BeforeBroadCast(slot uint64) types.AttackerResponse {

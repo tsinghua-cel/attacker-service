@@ -209,10 +209,17 @@ def background_strategy(args, validator, start):
     }
 
 
+def observation_only(args):
+    return args.proposer_mode == args.attester_mode == "default"
+
+
 def overrides(args, validator, start):
     folder = f"/data/ai/{args.run_id}"
     env = {
         "AI_STRATEGY": "ai-selfish",
+        "AI_ALLOW_ATTEST_GET_DATA": str(args.allow_attest_wait).lower(),
+        "AI_PROPOSER_MODE": args.proposer_mode,
+        "AI_ATTESTER_MODE": args.attester_mode,
         "AI_START_OBSERVE_SLOT": start + 32,
         "AI_END_TARGET_SLOT": start + 255,
         "AI_MIN_HISTORY_SLOTS": 32,
@@ -229,9 +236,9 @@ def overrides(args, validator, start):
         "AI_DATA_DIR": folder,
         "AI_ROUND_LOG_FILE": folder + "/agent-rounds.jsonl",
     }
-    if validator in args.bg:
+    if validator in args.bg or observation_only(args):
         env.update(AI_MODEL="", LLM_MODEL="")
-    else:
+    if validator not in args.bg:
         ms = getattr(args, "allow_ms_delay", False)
         rate = getattr(args, "el_mev_rate", 0)
         blind = getattr(args, "el_mev_blind", False)
@@ -244,6 +251,8 @@ def overrides(args, validator, start):
                 key += f"-thr{threshold}"
             if blind:
                 key += "-blind"
+            if args.allow_attest_wait or args.proposer_mode != "auto" or args.attester_mode != "auto":
+                key += f"-aw{int(args.allow_attest_wait)}-pm{args.proposer_mode}-am{args.attester_mode}"
         env.update(
             AI_PROMPT_CACHE_KEY=key,
             AI_ALLOW_MS_DELAY=str(ms).lower(),
@@ -263,7 +272,8 @@ def reload_node(args, start, v):
     manage.reload_service(v + 1, overrides(args, v, start))
     url = manage.service_url(v + 1)
     state = request(url + "/v1/ai/status")
-    if (state["state"] == "waiting_for_configuration") != (v in args.bg) or state["state"] == "error":
+    idle = v in args.bg or observation_only(args)
+    if (state["state"] == "waiting_for_configuration") != idle or state["state"] == "error":
         raise RuntimeError(f"check model configuration on validator {v}")
 
     def observed():
@@ -400,6 +410,7 @@ def execute(args):
                 reward_view=agent_env["AI_REWARD_VIEW"],
                 prompt_cache_key=agent_env["AI_PROMPT_CACHE_KEY"],
                 prysm_version=beacon("node/version")["data"],
+                beacon_binary_sha256=hashlib.sha256((args.root / "bin/beacon-chain").read_bytes()).hexdigest(),
                 binary_sha256=hashlib.sha256((args.root / "bin/attacker").read_bytes()).hexdigest(),
             )
             write(run / "manifest.json", manifest)
@@ -437,20 +448,31 @@ def reset_services(skip_idle=False):
     return [v for v, job in jobs.items() if job.exception()]
 
 
+def archive_file(run, v, name, directory):
+    archive = run / directory / f"{v}.jsonl"
+    source = data_path(run, v) / name
+    if not archive.is_file() and source.is_file():
+        tmp = archive.with_suffix(".tmp")
+        shutil.copyfile(source, tmp)
+        tmp.replace(archive)
+    return archive
+
+
 def finish_archive(run, manifest, summary):
+    (run / "attestation_events").mkdir(exist_ok=True)
+    for v in VALIDATORS:
+        archive_file(run, v, "attestation-events.jsonl", "attestation_events")
+    # A filtered validator may have no eligible duties during the window.
+    require_rounds = manifest.get("proposer_mode", "auto") == manifest.get("attester_mode", "auto") == "auto"
     (run / "rounds").mkdir(exist_ok=True)
     missing = []
     prompts = {}
     for v in manifest["agent_ids"]:
-        archive = run / "rounds" / f"{v}.jsonl"
+        archive = archive_file(run, v, "agent-rounds.jsonl", "rounds")
         if not archive.is_file():
-            source = data_path(run, v) / "agent-rounds.jsonl"
-            if not source.is_file():
+            if require_rounds:
                 missing.append(v)
-                continue
-            tmp = archive.with_suffix(".tmp")
-            shutil.copyfile(source, tmp)
-            tmp.replace(archive)
+            continue
         with archive.open() as log:
             line = log.readline()
         if not line.endswith("\n"):
@@ -537,6 +559,9 @@ def main():
     parser.add_argument("--block-delay-ms", type=int, default=1500)
     parser.add_argument("--vote-delay-ms", type=int, default=6500)
     parser.add_argument("--prompt-cache-key", help="shared agent cache key (default by view, MEV rate and delay mode; empty disables)")
+    parser.add_argument("--allow-attest-wait", action="store_true")
+    parser.add_argument("--proposer-mode", choices=("auto", "default"), default="auto")
+    parser.add_argument("--attester-mode", choices=("auto", "default"), default="auto")
     parser.add_argument("--allow-ms-delay", action="store_true", help="enable millisecond waits for agents")
     parser.add_argument("--el-mev-blind", action="store_true", help="fold simulated EL/MEV silently into proposer/est rewards without mentioning MEV in prompts or schema")
     parser.add_argument("--el-mev-rate", type=int, default=0, help="simulated proposer Gwei/ms (0 disables)")

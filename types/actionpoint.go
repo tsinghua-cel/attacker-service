@@ -5,6 +5,7 @@ type ActionPoint string
 var allActionPoints = make(map[ActionPoint]bool)
 
 const (
+	AttestBeforeGetData       ActionPoint = "AttestBeforeGetData"
 	AttestBeforeBroadCast     ActionPoint = "AttestBeforeBroadCast"
 	AttestAfterBroadCast      ActionPoint = "AttestAfterBroadCast"
 	AttestBeforeSign          ActionPoint = "AttestBeforeSign"
@@ -22,6 +23,7 @@ const (
 )
 
 func init() {
+	allActionPoints[AttestBeforeGetData] = true
 	allActionPoints[AttestBeforeBroadCast] = true
 	allActionPoints[AttestAfterBroadCast] = true
 	allActionPoints[AttestBeforeSign] = true

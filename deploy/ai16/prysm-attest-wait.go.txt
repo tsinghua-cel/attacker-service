@@ -1,0 +1,171 @@
+package attacker
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"sync"
+	"time"
+
+	"github.com/prysmaticlabs/prysm/v5/beacon-chain/core/feed"
+	statefeed "github.com/prysmaticlabs/prysm/v5/beacon-chain/core/feed/state"
+	"github.com/prysmaticlabs/prysm/v5/consensus-types/primitives"
+	ethpb "github.com/prysmaticlabs/prysm/v5/proto/prysm/v1alpha1"
+	"github.com/prysmaticlabs/prysm/v5/time/slots"
+	attackclient "github.com/tsinghua-cel/attacker-client-go/client"
+)
+
+type attestHead interface{ HeadSlot() primitives.Slot }
+
+type AttestWaitOutcome struct {
+	Slot              uint64 `json:"slot"`
+	UID               string `json:"uid"`
+	EnteredAtUnixNano int64  `json:"entered_at_unix_nano,string"`
+	HeadSlotAtEntry   uint64 `json:"head_slot_at_entry"`
+	RequestedWaitMS   int64  `json:"requested_wait_ms"`
+	ActualWaitMS      int64  `json:"actual_wait_ms"`
+	WakeReason        string `json:"wake_reason"`
+}
+
+type attestationEvent struct {
+	AttestWaitOutcome
+	SelectedAtUnixNano int64  `json:"selected_at_unix_nano,string"`
+	HeadSlotAtSelect   uint64 `json:"head_slot_at_select"`
+	HeadRoot           string `json:"head_root"`
+	SourceEpoch        uint64 `json:"source_epoch"`
+	TargetEpoch        uint64 `json:"target_epoch"`
+	TargetRoot         string `json:"target_root"`
+	Error              string `json:"error,omitempty"`
+}
+
+var attestHTTP = &http.Client{Timeout: 2 * time.Second}
+
+func attestRPC(ctx context.Context, endpoint, method string, param any) attackclient.AttackerResponse {
+	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": []any{param}})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return attackclient.AttackerResponse{}
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := attestHTTP.Do(req)
+	if err != nil {
+		return attackclient.AttackerResponse{}
+	}
+	defer resp.Body.Close()
+	var reply struct {
+		Result attackclient.AttackerResponse `json:"result"`
+	}
+	if method == "admin_reportAttestationEvent" {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return attackclient.AttackerResponse{}
+	}
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 8192)).Decode(&reply) != nil {
+		return attackclient.AttackerResponse{}
+	}
+	return reply.Result
+}
+
+func BeforeGetAttestationData(ctx context.Context, slot uint64, head attestHead, notifier statefeed.Notifier, clock interface{ GenesisTime() time.Time }) (AttestWaitOutcome, error) {
+	out := AttestWaitOutcome{Slot: slot, EnteredAtUnixNano: time.Now().UnixNano(), WakeReason: "default"}
+	endpoint := os.Getenv("ATTACKER_SERVICE_URL")
+	if endpoint == "" || head == nil {
+		return out, nil
+	}
+	out.HeadSlotAtEntry = uint64(head.HeadSlot())
+	reply := attestRPC(ctx, endpoint, "attest_beforeGetData", slot)
+	if reply.Cmd == attackclient.CMD_RETURN {
+		return out, errors.New("attestation data interrupted by strategy")
+	}
+	var plan struct {
+		UID       string `json:"uid"`
+		MaxWaitMS int64  `json:"max_wait_ms"`
+	}
+	if reply.Result != "" && json.Unmarshal([]byte(reply.Result), &plan) == nil {
+		out.UID, out.RequestedWaitMS = plan.UID, plan.MaxWaitMS
+	}
+	switch {
+	case out.HeadSlotAtEntry >= slot:
+		out.WakeReason = "already_present"
+	case ctx.Err() != nil:
+		out.WakeReason = "ctx_done"
+	case out.RequestedWaitMS > 0 && clock != nil:
+		start := time.Now()
+		deadline := slots.StartTime(uint64(clock.GenesisTime().Unix()), primitives.Slot(slot)).Add(5800 * time.Millisecond)
+		if out.RequestedWaitMS <= deadline.Sub(start).Milliseconds() {
+			deadline = start.Add(time.Duration(out.RequestedWaitMS) * time.Millisecond)
+		}
+		out.WakeReason = waitForHead(ctx, slot, head, notifier, deadline)
+		out.ActualWaitMS = time.Since(start).Milliseconds()
+	}
+	return out, nil
+}
+
+func waitForHead(ctx context.Context, slot uint64, head attestHead, notifier statefeed.Notifier, deadline time.Time) string {
+	events := make(chan *feed.Event, 16)
+	if notifier != nil {
+		sub := notifier.StateFeed().Subscribe(events)
+		defer sub.Unsubscribe()
+	}
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	// Recheck after subscribing: the head can change during the RPC or subscription.
+	if uint64(head.HeadSlot()) >= slot {
+		return "block_arrived"
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return "ctx_done"
+		case <-timer.C:
+			return "timeout"
+		case <-ticker.C:
+		case ev := <-events:
+			if ev == nil || (ev.Type != statefeed.BlockProcessed && ev.Type != statefeed.NewHead) {
+				continue
+			}
+		}
+		if uint64(head.HeadSlot()) >= slot {
+			return "block_arrived"
+		}
+	}
+}
+
+var attestOnce sync.Once
+var attestQueue chan attestationEvent
+
+func ReportAttestationEvent(out AttestWaitOutcome, head attestHead, data *ethpb.AttestationData, selectionErr error) {
+	selected := time.Now()
+	endpoint := os.Getenv("ATTACKER_SERVICE_URL")
+	if endpoint == "" || head == nil {
+		return
+	}
+	ev := attestationEvent{AttestWaitOutcome: out, SelectedAtUnixNano: selected.UnixNano(), HeadSlotAtSelect: uint64(head.HeadSlot())}
+	if selectionErr != nil {
+		ev.Error = selectionErr.Error()
+	}
+	if data != nil {
+		ev.HeadRoot = fmt.Sprintf("0x%x", data.GetBeaconBlockRoot())
+		ev.SourceEpoch = uint64(data.GetSource().GetEpoch())
+		ev.TargetEpoch = uint64(data.GetTarget().GetEpoch())
+		ev.TargetRoot = fmt.Sprintf("0x%x", data.GetTarget().GetRoot())
+	}
+	attestOnce.Do(func() {
+		attestQueue = make(chan attestationEvent, 512)
+		go func() {
+			for e := range attestQueue {
+				attestRPC(context.Background(), endpoint, "admin_reportAttestationEvent", e)
+			}
+		}()
+	})
+	select {
+	case attestQueue <- ev:
+	default:
+	}
+}

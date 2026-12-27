@@ -42,11 +42,12 @@ func (b *roundBackend) AIObservation() json.RawMessage {
 	d, _ := json.Marshal(map[string]interface{}{"self_duties": duties, "current_slot": common.CurrentSlot(), "observed_at": time.Now().UTC(), "network": map[string]int{"seconds_per_slot": 6, "slots_per_epoch": 16}, "recent_slots": recent})
 	return d
 }
-func (b *roundBackend) AIStatus() types.AIStatus                  { b.mu.Lock(); defer b.mu.Unlock(); return b.status }
-func (b *roundBackend) SetAIStatus(s types.AIStatus)              { b.mu.Lock(); b.status = s; b.mu.Unlock() }
-func (*roundBackend) RecordBlockReceipt(types.BlockReceipt) error { return nil }
-func (*roundBackend) GetStrategy() *types.Strategy                { return &types.Strategy{} }
-func (b *roundBackend) UpdateStrategy(s types.Strategy) error     { b.applied <- s; return nil }
+func (b *roundBackend) AIStatus() types.AIStatus                          { b.mu.Lock(); defer b.mu.Unlock(); return b.status }
+func (b *roundBackend) SetAIStatus(s types.AIStatus)                      { b.mu.Lock(); b.status = s; b.mu.Unlock() }
+func (*roundBackend) RecordAttestationEvent(types.AttestationEvent) error { return nil }
+func (*roundBackend) RecordBlockReceipt(types.BlockReceipt) error         { return nil }
+func (*roundBackend) GetStrategy() *types.Strategy                        { return &types.Strategy{} }
+func (b *roundBackend) UpdateStrategy(s types.Strategy) error             { b.applied <- s; return nil }
 
 type roundAttacker struct {
 	types.AttackerInc

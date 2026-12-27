@@ -201,7 +201,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		input.Level = level
 		input.MaxDelay = 2 * seconds
 		input.TargetDuty = duty
-		input.SelfDuties = obs.Duties
+		input.SelfDuties = activeDuties(obs.Duties)
 		input.ExecutionMode = "apply"
 		if dryRun {
 			input.ExecutionMode = "dry_run"

@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"fmt"
+	"os"
 	"slices"
 	"sort"
 	"time"
@@ -208,11 +209,31 @@ func dutyDeadline(chain types.ChainBaseInfo, slot int64) time.Time {
 	return time.Unix(chain.GenesisTime+slot*int64(chain.SecondsPerSlot), 0).Add(-250 * time.Millisecond)
 }
 
+// Filter a copy so the observation retains the validator's full schedule.
+func activeDuties(schedule types.AISchedule) types.AISchedule {
+	proposerDefault := os.Getenv("AI_PROPOSER_MODE") == "default"
+	attesterDefault := os.Getenv("AI_ATTESTER_MODE") == "default"
+	if !proposerDefault && !attesterDefault {
+		return schedule
+	}
+	active := make([]types.AIDuty, 0, len(schedule.Opportunities))
+	for _, d := range schedule.Opportunities {
+		d.Roles = slices.DeleteFunc(slices.Clone(d.Roles), func(role string) bool {
+			return role == "proposer" && proposerDefault || role == "attester" && attesterDefault
+		})
+		if len(d.Roles) > 0 {
+			active = append(active, d)
+		}
+	}
+	schedule.Opportunities = active
+	return schedule
+}
+
 // A serial call can finish inside another duty's lead window.
 func selectDuty(schedule types.AISchedule, now, lead int64, attempted map[int64]bool, chain types.ChainBaseInfo, at time.Time) (types.AIDuty, bool) {
 	var first types.AIDuty
 	found := false
-	for _, d := range schedule.Opportunities {
+	for _, d := range activeDuties(schedule).Opportunities {
 		if d.Slot <= now || d.Slot > now+lead || attempted[d.Slot] || (found && d.Slot >= first.Slot) {
 			continue
 		}
