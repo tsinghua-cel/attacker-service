@@ -10,6 +10,7 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -270,6 +271,10 @@ func (c *Collector) blockCredit(ctx context.Context, root string) (credit, error
 }
 
 func (c *Collector) Collect(ctx context.Context) json.RawMessage {
+	return c.collectOnce(ctx, true)
+}
+
+func (c *Collector) collectOnce(ctx context.Context, allowRetry bool) json.RawMessage {
 	started := time.Now().UTC()
 	warnings := []string{}
 	out := M{"schema_version": "2.0", "observed_at": started.Format(time.RFC3339Nano), "node_id": c.NodeID, "validator_index": c.Index, "chain": M{"seconds_per_slot": c.Chain.SecondsPerSlot, "slots_per_epoch": c.Chain.SlotsPerEpoch, "genesis_time": c.Chain.GenesisTime}, "latest_block": nil, "earnings": nil}
@@ -321,6 +326,9 @@ func (c *Collector) Collect(ctx context.Context) json.RawMessage {
 		warnings = append(warnings, "own validator absent in anchored state")
 	} else {
 		schedule, slots := c.collectDuties(ctx, h.Header.Message, h.Root)
+		if allowRetry && len(schedule.Opportunities) == 0 && slices.Contains(schedule.Unavailable, "head changed during duty collection; retry with fresh observation") && ctx.Err() == nil {
+			return c.collectOnce(ctx, false)
+		}
 		c.attesterSlots = slots
 		out["self_duties"] = schedule
 		out["finalized_attestation_rewards"] = c.finalizedAttestations(ctx, number(state.Finalized.Epoch))

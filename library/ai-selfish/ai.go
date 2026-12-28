@@ -33,6 +33,17 @@ func slotSetting(name string) int64 {
 	return n
 }
 
+func minEarningsSamples(minHistory int) int {
+	if minHistory < 8 {
+		return minHistory
+	}
+	gap := minHistory / 8
+	if gap > 4 {
+		gap = 4
+	}
+	return minHistory - gap
+}
+
 func historyLimit() int {
 	if n, err := strconv.Atoi(os.Getenv("AI_HISTORY_LIMIT")); err == nil && n >= 1 && n <= 256 {
 		return n
@@ -178,9 +189,10 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 			continue
 		}
 		quality := input.DataQuality
-		if quality.WindowSlots < minHistory || quality.EarningsSlots < minHistory {
+		minEarnings := minEarningsSamples(minHistory)
+		if quality.WindowSlots < minHistory || quality.EarningsSlots < minEarnings {
 			status.State = "waiting_for_history"
-			status.Error = fmt.Sprintf("earnings samples %d/%d", quality.EarningsSlots, minHistory)
+			status.Error = fmt.Sprintf("earnings samples %d/%d", quality.EarningsSlots, minEarnings)
 			telemetry.SetAIStatus(status)
 			continue
 		}

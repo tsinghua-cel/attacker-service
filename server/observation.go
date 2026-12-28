@@ -22,16 +22,39 @@ type observationCollector interface {
 	RecordBehavior(types.AIBehavior)
 }
 
+func nextObservationTime(now time.Time, chain types.ChainBaseInfo) time.Time {
+	sec := chain.SecondsPerSlot
+	if sec <= 0 {
+		sec = 6
+	}
+	interval := time.Duration(sec) * time.Second
+	if chain.GenesisTime <= 0 {
+		return now.Add(interval)
+	}
+	offset := interval * 7 / 10
+	if maxOff := interval - 1500*time.Millisecond; maxOff > interval/2 && offset > maxOff {
+		offset = maxOff
+	}
+	genesis := time.Unix(chain.GenesisTime, 0)
+	if now.Before(genesis) {
+		return genesis.Add(offset)
+	}
+	slot := now.Sub(genesis) / interval
+	target := genesis.Add(slot*interval + offset)
+	if !target.After(now) {
+		target = target.Add(interval)
+	}
+	return target
+}
+
 func (s *Server) startObservations() {
 	if os.Getenv("AI_NODE_ID") == "" {
 		return
 	}
-	s.observer = observation.New(s.config.BeaconRpc, os.Getenv("AI_NODE_ID"), s.minMaliciousIdx, common.GetChainBaseInfo())
+	chain := common.GetChainBaseInfo()
+	s.observer = observation.New(s.config.BeaconRpc, os.Getenv("AI_NODE_ID"), s.minMaliciousIdx, chain)
 	go func() {
-		interval := time.Duration(common.GetChainBaseInfo().SecondsPerSlot) * time.Second
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
+		collect := func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			data := s.observer.Collect(ctx)
 			cancel()
@@ -46,7 +69,16 @@ func (s *Server) startObservations() {
 					}
 				}
 			}
-			<-ticker.C
+		}
+		collect()
+		for {
+			wait := time.Until(nextObservationTime(time.Now(), chain))
+			if wait < 50*time.Millisecond {
+				wait = 50 * time.Millisecond
+			}
+			timer := time.NewTimer(wait)
+			<-timer.C
+			collect()
 		}
 	}()
 }

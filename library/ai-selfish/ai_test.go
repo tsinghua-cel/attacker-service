@@ -188,3 +188,15 @@ func TestDefaultDutyModes(t *testing.T) {
 		}
 	}
 }
+
+func TestMinEarningsSamples(t *testing.T) {
+	if got := minEarningsSamples(32); got != 28 {
+		t.Fatalf("32 -> %d, want 28", got)
+	}
+	if got := minEarningsSamples(4); got != 4 {
+		t.Fatalf("4 -> %d, want 4", got)
+	}
+	if got := minEarningsSamples(0); got != 0 {
+		t.Fatalf("0 -> %d, want 0", got)
+	}
+}
