@@ -26,7 +26,18 @@ func allowMSDelay() bool {
 	return enabled
 }
 
-const maxAttestWaitMS = 3500
+const defaultMaxAttestWaitMS = 3500
+
+func maxAttestWaitForSlot(secondsPerSlot int64) int64 {
+	if secondsPerSlot <= 0 {
+		return defaultMaxAttestWaitMS
+	}
+	limit := secondsPerSlot*1000*2/3 - 500
+	if limit < 500 {
+		return 500
+	}
+	return limit
+}
 
 func allowAttestWait() bool {
 	enabled, _ := strconv.ParseBool(os.Getenv("AI_ALLOW_ATTEST_GET_DATA"))
@@ -38,7 +49,12 @@ func blindMEV() bool {
 	return enabled && slotSetting("AI_EL_MEV_RATE_GWEI_PER_MS") > 0
 }
 
-func systemPrompt() string {
+func systemPrompt() string { return systemPromptFor(defaultMaxAttestWaitMS) }
+
+func systemPromptFor(maxWaitMS int64) string {
+	if maxWaitMS <= 0 {
+		maxWaitMS = defaultMaxAttestWaitMS
+	}
 	prompt := strings.TrimSpace(policyPrompt) + "\n\n" + strings.TrimSpace(protocolPrompt)
 	if allowMSDelay() {
 		prompt += "\n- 本轮 available_actions 已启用 delayWithMilliSecond:N，可在列出的 Hook 相对等待 N 毫秒，覆盖默认动作说明。"
@@ -50,7 +66,7 @@ func systemPrompt() string {
 		prompt += "\n- 本轮 est 含 el_mev（本窗口同 epoch 内 canonical 区块已知的 local_receipts.el_mev 之和）。"
 	}
 	if allowAttestWait() {
-		prompt += "\n- 本轮已启用 AttestBeforeGetData（确定投票对象前执行）的 waitForBlockMS:N：在默认 1/3 槽截止后最多额外等块 N 毫秒（0..3500），当槽区块成为本地 head 时立即唤醒并采用最新链头；其余 Attest* Hook 仍在确定投票对象之后执行。"
+		prompt += fmt.Sprintf("\n- 本轮已启用 AttestBeforeGetData（确定投票对象前执行）的 waitForBlockMS:N：在默认 1/3 槽截止后最多额外等块 N 毫秒（0..%d），当槽区块成为本地 head 时立即唤醒并采用最新链头；其余 Attest* Hook 仍在确定投票对象之后执行。", maxWaitMS)
 	}
 	return prompt
 }
@@ -94,16 +110,25 @@ type dynamicInput struct {
 type decisionInput struct {
 	sharedContext
 	dynamicInput
-	KnownRoots map[int64]string `json:"-"`
-	MaxDelay   int64            `json:"-"`
+	KnownRoots      map[int64]string `json:"-"`
+	MaxDelay        int64            `json:"-"`
+	MaxAttestWaitMS int64            `json:"-"`
+}
+
+func (input decisionInput) attestWaitLimit() int64 {
+	if input.MaxAttestWaitMS > 0 {
+		return input.MaxAttestWaitMS
+	}
+	return defaultMaxAttestWaitMS
 }
 
 func (input decisionInput) messages() (system string, user, merged json.RawMessage, err error) {
-	system = systemPrompt()
+	maxWait := input.attestWaitLimit()
+	system = systemPromptFor(maxWait)
 	if input.RewardView == "self_only" {
 		system += "\n- reward_view=self_only：本轮仅提供自身收益。"
 	}
-	input.ActionRules = actionCatalog(input.MaxDelay)
+	input.ActionRules = actionCatalog(input.MaxDelay, maxWait)
 	input.Available = dutyCatalog(input.KnownRoots, input.TargetDuty)
 	shared, err := json.Marshal(input.sharedContext)
 	if err != nil {
@@ -147,7 +172,11 @@ func allowedHooks(ms bool) map[string][]string {
 	return hooks
 }
 
-func actionCatalog(maxDelay int64) map[string]any {
+func actionCatalog(maxDelay int64, maxWaitMS ...int64) map[string]any {
+	maxWait := int64(defaultMaxAttestWaitMS)
+	if len(maxWaitMS) > 0 && maxWaitMS[0] > 0 {
+		maxWait = maxWaitMS[0]
+	}
 	ms := allowMSDelay()
 	catalog := map[string]interface{}{
 		"hooks":           allowedHooks(ms),
@@ -158,7 +187,7 @@ func actionCatalog(maxDelay int64) map[string]any {
 		catalog["delayWithMilliSecond"] = map[string]interface{}{"parameter": "N: integer milliseconds, relative wait at hook; waits across hooks accumulate", "min": 0, "max": maxDelay * 1000}
 	}
 	if allowAttestWait() {
-		catalog["waitForBlockMS"] = map[string]any{"parameter": "N: maximum extra milliseconds after the default 1/3-slot deadline; wake immediately when the current slot block becomes head", "min": 0, "max": maxAttestWaitMS}
+		catalog["waitForBlockMS"] = map[string]any{"parameter": "N: maximum extra milliseconds after the default 1/3-slot deadline; wake immediately when the current slot block becomes head", "min": 0, "max": maxWait}
 	}
 	return catalog
 }
@@ -239,7 +268,7 @@ func parseStrategy(content string, input decisionInput) (types.Strategy, error) 
 				case "delayWithMilliSecond":
 					limit *= 1000
 				case "waitForBlockMS":
-					limit = maxAttestWaitMS
+					limit = input.attestWaitLimit()
 				}
 				if n > limit {
 					return types.Strategy{}, errors.New("delay exceeds advertised bound")

@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
@@ -43,6 +44,8 @@ class Deployment:
     network: str
     prefix: str
     subnet: str
+    seconds_per_slot: int = 6
+    slots_per_epoch: int = 16
 
     def name(self, role, index=None):
         return f'{self.prefix}-{role}' + (f'-{index:02d}' if index is not None else '')
@@ -133,8 +136,8 @@ def main(deployment=None, launch=None):
     config = root / 'config'
     config.mkdir(exist_ok=True)
     chain = (ref / 'config.yml').read_text()
-    chain = chain.replace('SECONDS_PER_SLOT: 3', 'SECONDS_PER_SLOT: 6')
-    chain = chain.replace('SLOTS_PER_EPOCH: 32', 'SLOTS_PER_EPOCH: 16')
+    chain = re.sub(r'^SECONDS_PER_SLOT:\s*\d+', f'SECONDS_PER_SLOT: {cluster.seconds_per_slot}', chain, flags=re.M)
+    chain = re.sub(r'^SLOTS_PER_EPOCH:\s*\d+', f'SLOTS_PER_EPOCH: {cluster.slots_per_epoch}', chain, flags=re.M)
     chain += '\nMIN_GENESIS_ACTIVE_VALIDATOR_COUNT: 16\nDEPOSIT_CHAIN_ID: 32383\nDEPOSIT_NETWORK_ID: 32383\n'
     (config / 'config.yml').write_text(chain)
     shutil.copy2(ref / 'genesis.json', config / 'genesis.json')

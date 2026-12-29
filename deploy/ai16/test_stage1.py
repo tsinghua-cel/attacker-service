@@ -1137,7 +1137,7 @@ class Stage1(unittest.TestCase):
                 return {"state": "waiting_for_configuration"}
             return {"state": "waiting_for_window", "model": "fixture"}
 
-        def capture(run, start, end, genesis, summary):
+        def capture(run, start, end, genesis, summary, sps=6, spe=16):
             self.assertEqual(start % 16, 0)
             self.assertGreaterEqual(start, 232)
             self.assertEqual(end, start + 319)
@@ -1193,3 +1193,35 @@ class Stage1(unittest.TestCase):
             for v in range(16):
                 ev = json.loads((run / "attestation_events" / f"{v}.jsonl").read_text())
                 self.assertEqual(ev["slot"], manifest["start_slot"] + v)
+
+
+class Timing12s32SpeTests(unittest.TestCase):
+    def test_12s_32spe_overrides_and_background_and_archive(self):
+        args = argparse.Namespace(
+            run_id="S12-12S-TEST",
+            scenario="B2",
+            bg=[0, 1],
+            block_delay_ms=5600,
+            vote_delay_ms=13000,
+            allow_ms_delay=True,
+            allow_attest_wait=True,
+            proposer_mode="auto",
+            attester_mode="auto",
+            el_mev_blind=False,
+            el_mev_rate=500,
+            el_mev_cap_ms=5000,
+            el_mev_threshold_ms=0,
+            lead_slots=3,
+            timeout=15,
+            post_settle_epochs=4,
+            prompt_cache_key=None,
+        )
+        env = runner.overrides(args, 2, 64, sps=12, spe=32)
+        self.assertEqual(env["AI_START_OBSERVE_SLOT"], 128)
+        self.assertEqual(env["AI_END_TARGET_SLOT"], 575)
+        self.assertGreaterEqual(env["AI_MAX_RUNTIME_SECONDS"], 9000)
+        self.assertIn("sps12-spe32-cap5000", env["AI_PROMPT_CACHE_KEY"])
+        bg = runner.background_strategy(args, 0, 64, spe=32)
+        self.assertEqual(bg["validator"][0]["attacker_start_slot"], 256)
+        self.assertEqual(bg["validator"][0]["attacker_end_slot"], 383)
+        self.assertEqual(len(bg["slots"]), 128)

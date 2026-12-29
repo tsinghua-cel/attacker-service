@@ -71,8 +71,8 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 	runtimeLimit := 0
 	if n, e := strconv.Atoi(os.Getenv("AI_MAX_RUNTIME_SECONDS")); e == nil && n > 0 {
 		runtimeLimit = n
-		if runtimeLimit > 7200 {
-			runtimeLimit = 7200
+		if runtimeLimit > 28800 {
+			runtimeLimit = 28800
 		}
 	}
 	if runtimeLimit > 0 {
@@ -212,6 +212,7 @@ func (*Instance) Run(ctx context.Context, p types.LibraryParams, _ types.FeedBac
 		input.Target = start
 		input.Level = level
 		input.MaxDelay = 2 * seconds
+		input.MaxAttestWaitMS = maxAttestWaitForSlot(seconds)
 		input.TargetDuty = duty
 		input.SelfDuties = activeDuties(obs.Duties)
 		input.ExecutionMode = "apply"

@@ -46,7 +46,7 @@ def copy_settings(source, destination, node, subnet=SUBNET):
             out.write(f"{key}={value}\n")
 
 
-def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None):
+def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None, seconds_per_slot=6, slots_per_epoch=16):
     root = manage.safe_root(root or ROOT)
     manage.validate_cluster(network, prefix, subnet)
     if not binary.is_file():
@@ -58,7 +58,7 @@ def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PRE
 
     base.docker("network", "inspect", EGRESS)
     root.mkdir(mode=0o700, parents=True)
-    cluster = base.Deployment(root / "fresh", root / "fresh-reference", network, prefix, subnet)
+    cluster = base.Deployment(root / "fresh", root / "fresh-reference", network, prefix, subnet, seconds_per_slot=seconds_per_slot, slots_per_epoch=slots_per_epoch)
     with manage.cluster_lock(root):
         prepare(cluster, binary, env_dir or LEGACY / "env", beacon_binary)
         # Preserve ownership for cleanup if startup fails before deployment.json is published.
@@ -131,6 +131,8 @@ def parse_args(argv=None):
     parser.add_argument("--prefix")
     parser.add_argument("--subnet")
     parser.add_argument("--env-dir", type=Path, default=LEGACY / "env")
+    parser.add_argument("--seconds-per-slot", type=int, default=6)
+    parser.add_argument("--slots-per-epoch", type=int, default=16)
     parser.add_argument("--teardown", action="store_true")
     parser.add_argument("--archive-to", type=Path)
     args = parser.parse_args(argv)
@@ -138,6 +140,8 @@ def parse_args(argv=None):
         parser.error("invalid cluster id")
     if args.archive_to and not args.teardown:
         parser.error("--archive-to requires --teardown")
+    if (args.seconds_per_slot, args.slots_per_epoch) not in ((6, 16), (12, 32)):
+        parser.error("supported timing pairs are (6, 16) and (12, 32)")
     suffix = "-" + args.cluster if args.cluster else ""
     args.root = args.root or (LEGACY.with_name(NETWORK + suffix) if suffix else ROOT)
     if not args.teardown or args.cluster:
@@ -163,7 +167,7 @@ def main(argv=None):
     if args.teardown:
         teardown(**settings, archive_to=args.archive_to)
     else:
-        deploy(args.binary, **settings, env_dir=args.env_dir, beacon_binary=args.beacon_binary)
+        deploy(args.binary, **settings, env_dir=args.env_dir, beacon_binary=args.beacon_binary, seconds_per_slot=args.seconds_per_slot, slots_per_epoch=args.slots_per_epoch)
 
 
 if __name__ == "__main__":

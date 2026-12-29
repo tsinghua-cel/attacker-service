@@ -200,3 +200,31 @@ func TestMinEarningsSamples(t *testing.T) {
 		t.Fatalf("0 -> %d, want 0", got)
 	}
 }
+
+func TestAttestWaitLimitScalesWithSlotDuration(t *testing.T) {
+	if got := maxAttestWaitForSlot(6); got != 3500 {
+		t.Fatalf("expected 3500ms for 6s slot, got %d", got)
+	}
+	if got := maxAttestWaitForSlot(12); got != 7500 {
+		t.Fatalf("expected 7500ms for 12s slot, got %d", got)
+	}
+	t.Setenv("AI_ALLOW_ATTEST_GET_DATA", "true")
+	t.Setenv("AI_ATTESTER_MODE", "auto")
+	input := decisionInput{
+		dynamicInput:    dynamicInput{RequestID: "req-12s", Self: 2, Current: 100, Target: 103, TargetDuty: types.AIDuty{Slot: 103, Roles: []string{"attester"}}},
+		MaxDelay:        24,
+		MaxAttestWaitMS: maxAttestWaitForSlot(12),
+	}
+	system, _, _, err := input.messages()
+	if err != nil || !strings.Contains(system, "（0..7500）") || !strings.Contains(system, `"max":7500`) {
+		t.Fatalf("expected 7500ms wait bound in 12s system prompt, err=%v", err)
+	}
+	okJSON := `{"uid":"req-12s","slots":[{"slot":"103","level":0,"actions":{"AttestBeforeGetData":"waitForBlockMS:7500"}}],"validator":[{"validator_index":2,"attacker_start_slot":103,"attacker_end_slot":103}]}`
+	if _, err := parseStrategy(okJSON, input); err != nil {
+		t.Fatalf("expected waitForBlockMS:7500 to pass, got %v", err)
+	}
+	badJSON := `{"uid":"req-12s","slots":[{"slot":"103","level":0,"actions":{"AttestBeforeGetData":"waitForBlockMS:7501"}}],"validator":[{"validator_index":2,"attacker_start_slot":103,"attacker_end_slot":103}]}`
+	if _, err := parseStrategy(badJSON, input); err == nil {
+		t.Fatalf("expected waitForBlockMS:7501 to be rejected")
+	}
+}

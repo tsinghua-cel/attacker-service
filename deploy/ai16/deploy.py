@@ -66,7 +66,7 @@ def start_clients(config,genesis, *, root=ROOT, stage1=False, cluster=None):
             volumes=[(config,'/config',True),(folder,'/data',False)],env={'ATTACKER_SERVICE_URL':f'http://{subnet}.{140+i}:19000'},
             memory='1g',cpus='1',extra=['--entrypoint=/usr/bin/validator'])
     manifest={'experiment':cluster.network,'prefix':cluster.prefix,'nodes':16,'validators':16,'attacker_services':16,
-              'seconds_per_slot':6,'slots_per_epoch':16,'genesis_timestamp':int(genesis['timestamp'],16),
+              'seconds_per_slot':cluster.seconds_per_slot,'slots_per_epoch':cluster.slots_per_epoch,'genesis_timestamp':int(genesis['timestamp'],16),
               'strategy':strategy,'subnet_prefix':subnet,'root':str(root),'project':project,'provider_configured':False,'env_dir':str(root/'env'),'fresh_data_dir':str(fresh/'data')}
     temporary = fresh/'deployment.json.tmp'
     temporary.write_text(json.dumps(manifest,indent=2))

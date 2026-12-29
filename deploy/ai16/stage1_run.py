@@ -42,9 +42,9 @@ def beacon(path, body=None, node=1):
     return response
 
 
-def duties(epoch):
+def duties(epoch, spe=16):
     proposals = beacon(f"validator/duties/proposer/{epoch}")["data"]
-    committees = beacon(f"beacon/states/{epoch * 16}/committees?epoch={epoch}")["data"]
+    committees = beacon(f"beacon/states/{epoch * spe}/committees?epoch={epoch}")["data"]
     rows = [
         {"slot": int(d["slot"]), "validator_index": int(d["validator_index"]), "role": "proposer"}
         for d in proposals
@@ -55,10 +55,10 @@ def duties(epoch):
         for v in c["validators"]
     ]
     if (
-        len(rows) != 32
-        or sorted(int(d["slot"]) for d in proposals) != list(range(epoch * 16, epoch * 16 + 16))
+        len(rows) != spe + len(VALIDATORS)
+        or sorted(int(d["slot"]) for d in proposals) != list(range(epoch * spe, epoch * spe + spe))
         or sorted(d["validator_index"] for d in rows if d["role"] == "attester") != list(VALIDATORS)
-        or any(d["slot"] // 16 != epoch or d["validator_index"] not in VALIDATORS for d in rows)
+        or any(d["slot"] // spe != epoch or d["validator_index"] not in VALIDATORS for d in rows)
     ):
         raise ValueError(f"incomplete duty map for epoch {epoch}")
     return rows
@@ -92,10 +92,10 @@ def balances(slot):
     return values
 
 
-def settle_epoch(epoch, canonical, checkpoint=None):
+def settle_epoch(epoch, canonical, checkpoint=None, spe=16):
     response = beacon(f"beacon/rewards/attestations/{epoch}", [])
     blocks = []
-    for slot in range(epoch * 16, epoch * 16 + 16):
+    for slot in range(epoch * spe, epoch * spe + spe):
         if slot not in canonical:
             continue
         root, proposer = canonical[slot]
@@ -119,17 +119,17 @@ def settle_epoch(epoch, canonical, checkpoint=None):
         "attestation_api_finalized": response.get("finalized"),
         "attestations": response["data"],
         "blocks": blocks,
-        "balances_before": balances(epoch * 16 - 1),
-        "balances_after": balances(epoch * 16 + 15),
+        "balances_before": balances(epoch * spe - 1),
+        "balances_after": balances(epoch * spe + spe - 1),
         "validators": summarize_rewards(response["data"]["total_rewards"], blocks),
     }
 
 
-def finalized_history(first, checkpoint):
+def finalized_history(first, checkpoint, spe=16):
     # Walk actual parents. A failed lookup must never turn into a zero-reward missed slot.
     canonical = {}
     root = checkpoint["root"]
-    previous = int(checkpoint["epoch"]) * 16 + 1
+    previous = int(checkpoint["epoch"]) * spe + 1
     while previous > first:
         header = beacon("beacon/headers/" + root)["data"]["header"]["message"]
         slot = int(header["slot"])
@@ -141,17 +141,17 @@ def finalized_history(first, checkpoint):
     return canonical
 
 
-def settle(run, start, summary):
+def settle(run, start, summary, sps=6, spe=16):
     def finalized():
         cp = beacon("beacon/states/head/finality_checkpoints")["data"]["finalized"]
-        return cp if int(cp["epoch"]) >= start // 16 + 17 else None
+        return cp if int(cp["epoch"]) >= start // spe + 17 else None
 
-    checkpoint = manage.wait(finalized, "final settlement checkpoint", 1200)
-    canonical = manage.wait(lambda: finalized_history(start, checkpoint), "finalized headers", 300)
+    checkpoint = manage.wait(finalized, "final settlement checkpoint", max(1200, 8 * spe * sps))
+    canonical = manage.wait(lambda: finalized_history(start, checkpoint, spe), "finalized headers", 300)
     summary.update(
         finalized=checkpoint,
         canonical=canonical,
-        missed=[s for s in range(start, start + 256) if s not in canonical],
+        missed=[s for s in range(start, start + 16 * spe) if s not in canonical],
     )
     write(run / "chain_summary.json", summary)
     # Decode votes only against their finalized containing block, separate
@@ -171,10 +171,10 @@ def settle(run, start, summary):
                 included[key] = min(slot, included.get(key, slot))
     summary.update(first_canonical_inclusion=included, unavailable_vote_slots=sorted(set(unavailable)))
     result = {"finalized": checkpoint, "epochs": [], "pending": {}}
-    for epoch in range(start // 16 + 2, start // 16 + 16):
+    for epoch in range(start // spe + 2, start // spe + 16):
         try:
             settled = manage.wait(
-                lambda epoch=epoch: settle_epoch(epoch, canonical, checkpoint), f"epoch {epoch}", 90
+                lambda epoch=epoch: settle_epoch(epoch, canonical, checkpoint, spe), f"epoch {epoch}", 180
             )
             result["epochs"].append(settled)
         except RuntimeError as exc:
@@ -190,22 +190,24 @@ def settle(run, start, summary):
     return not result["pending"]
 
 
-def background_strategy(args, validator, start):
+def background_strategy(args, validator, start, spe=16):
     if args.scenario in ("C", "H0") or (args.scenario == "B1" and validator != args.bg[0]):
         return None
     vote = args.scenario == "V2"
     delay = args.vote_delay_ms if vote else args.block_delay_ms
     actions = {("Attest" if vote else "Block") + "BeforeBroadCast": f"delayWithMilliSecond:{delay}"}
+    change_start = start + 6 * spe
+    change_end = start + 10 * spe - 1
     scope = {
         "validator_index": validator,
-        "attacker_start_slot": start + 96,
-        "attacker_end_slot": start + 159,
+        "attacker_start_slot": change_start,
+        "attacker_end_slot": change_end,
     }
     return {
         "uid": str(uuid.uuid4()),
         "category": "background",
         "validator": [scope],
-        "slots": [{"slot": str(s), "level": 0, "actions": actions} for s in range(start + 96, start + 160)],
+        "slots": [{"slot": str(s), "level": 0, "actions": actions} for s in range(change_start, change_end + 1)],
     }
 
 
@@ -213,21 +215,22 @@ def observation_only(args):
     return args.proposer_mode == args.attester_mode == "default"
 
 
-def overrides(args, validator, start):
+def overrides(args, validator, start, sps=6, spe=16):
     folder = f"/data/ai/{args.run_id}"
+    runtime_sec = 3600 if (sps, spe) == (6, 16) else max(3600, (16 + getattr(args, "post_settle_epochs", 4) + 6) * spe * sps)
     env = {
         "AI_STRATEGY": "ai-selfish",
         "AI_ALLOW_ATTEST_GET_DATA": str(args.allow_attest_wait).lower(),
         "AI_PROPOSER_MODE": args.proposer_mode,
         "AI_ATTESTER_MODE": args.attester_mode,
-        "AI_START_OBSERVE_SLOT": start + 32,
-        "AI_END_TARGET_SLOT": start + 255,
+        "AI_START_OBSERVE_SLOT": start + 2 * spe,
+        "AI_END_TARGET_SLOT": start + 16 * spe - 1,
         "AI_MIN_HISTORY_SLOTS": 32,
         "AI_HISTORY_LIMIT": 64,
         "AI_MAX_ROUNDS": 0,
         "AI_WARMUP_SLOTS": 0,
         "AI_SELFISH_ROUND_SLOTS": 1,
-        "AI_MAX_RUNTIME_SECONDS": 3600,
+        "AI_MAX_RUNTIME_SECONDS": runtime_sec,
         "AI_STOP_AT_UNIX": "",
         "AI_DRY_RUN": "false",
         "AI_REWARD_VIEW": "self_only" if args.scenario.startswith("H") else "all",
@@ -253,6 +256,8 @@ def overrides(args, validator, start):
                 key += "-blind"
             if args.allow_attest_wait or args.proposer_mode != "auto" or args.attester_mode != "auto":
                 key += f"-aw{int(args.allow_attest_wait)}-pm{args.proposer_mode}-am{args.attester_mode}"
+            if (sps, spe) != (6, 16):
+                key += f"-sps{sps}-spe{spe}-cap{getattr(args, 'el_mev_cap_ms', 2500)}"
         env.update(
             AI_PROMPT_CACHE_KEY=key,
             AI_ALLOW_MS_DELAY=str(ms).lower(),
@@ -268,8 +273,8 @@ def data_path(run, v):
     return manage.FRESH / f"data/attacker-{v + 1:02d}/ai" / run.name
 
 
-def reload_node(args, start, v):
-    manage.reload_service(v + 1, overrides(args, v, start))
+def reload_node(args, start, v, sps=6, spe=16):
+    manage.reload_service(v + 1, overrides(args, v, start, sps, spe))
     url = manage.service_url(v + 1)
     state = request(url + "/v1/ai/status")
     idle = v in args.bg or observation_only(args)
@@ -280,14 +285,14 @@ def reload_node(args, start, v):
         snapshot = request(url + "/v1/ai/observation")
         return snapshot.get("validator_index") == v and bool(snapshot.get("recent_slots"))
 
-    manage.wait(observed, f"observation for validator {v}", 60)
-    strategy = background_strategy(args, v, start) if v in args.bg else None
+    manage.wait(observed, f"observation for validator {v}", max(60, 6 * sps))
+    strategy = background_strategy(args, v, start, spe) if v in args.bg else None
     if strategy and request(url + "/v1/update-strategy", strategy) != "ok":
         raise RuntimeError(f"background strategy {v} rejected")
     return {"validator_index": v, "model": state.get("model"), "background_strategy": strategy}
 
 
-def capture(run, start, end, genesis, summary):
+def capture(run, start, end, genesis, summary, sps=6, spe=16):
     stamps = {}
     snapshots = {v: set() for v in VALIDATORS}
     coverage = {v: set() for v in VALIDATORS}
@@ -297,14 +302,14 @@ def capture(run, start, end, genesis, summary):
         (run / "observations" / str(v)).mkdir()
         (run / "behavior" / f"{v}.jsonl").touch()
     job = None
-    epoch = start // 16
+    epoch = start // spe
     table = []
     write(run / "duties.json", table)
     with ThreadPoolExecutor(max_workers=1) as pool:
         while True:
-            now = int((time.time() - genesis) // 6)
-            if epoch * 16 + 1 <= min(now, end) and epoch < start // 16 + 16 and job is None:
-                job = pool.submit(duties, epoch)
+            now = int((time.time() - genesis) // sps)
+            if epoch * spe + 1 <= min(now, end) and epoch < start // spe + 16 and job is None:
+                job = pool.submit(duties, epoch, spe)
             if job and job.done():
                 try:
                     table.extend(job.result())
@@ -312,7 +317,7 @@ def capture(run, start, end, genesis, summary):
                     epoch += 1
                 except (OSError, ValueError, KeyError) as exc:
                     summary["errors"].append({"slot": now, "duty_epoch": epoch, "error": str(exc)})
-                    if now >= (epoch + 1) * 16:
+                    if now >= (epoch + 1) * spe:
                         epoch += 1
                 job = None
             for v in VALIDATORS:
@@ -386,7 +391,8 @@ def execute(args):
     write(run / "manifest.json", manifest)
     try:
         spec = beacon("config/spec")["data"]
-        if (int(spec["SECONDS_PER_SLOT"]), int(spec["SLOTS_PER_EPOCH"])) != (6, 16):
+        sps, spe = int(spec["SECONDS_PER_SLOT"]), int(spec["SLOTS_PER_EPOCH"])
+        if (sps, spe) not in ((6, 16), (12, 32)):
             raise ValueError("unexpected chain timing")
         with ThreadPoolExecutor(max_workers=8) as pool:
             summary["initial_heads"] = list(pool.map(ready, VALIDATORS))
@@ -395,18 +401,21 @@ def execute(args):
                 raise ValueError("expected 16 active validators")
             genesis = beacon("beacon/genesis")["data"]
             t0 = int(genesis["genesis_time"])
-            now = int((time.time() - t0) // 6)
+            now = int((time.time() - t0) // sps)
             if any(abs(now - int(h["header"]["message"]["slot"])) > 3 for h in summary["initial_heads"]):
                 raise ValueError("beacon heads differ from chain clock by more than three slots")
-            start = ((max(0, now) + 32 + 15) // 16) * 16
-            end = start + 255 + 16 * args.post_settle_epochs
-            agent_env = overrides(args, agents[0], start)
+            align_lead = 32 if sps == 6 else 16
+            start = ((max(0, now) + align_lead + spe - 1) // spe) * spe
+            end = start + 16 * spe - 1 + spe * args.post_settle_epochs
+            agent_env = overrides(args, agents[0], start, sps, spe)
             manifest.update(
+                seconds_per_slot=sps,
+                slots_per_epoch=spe,
                 genesis=genesis,
                 start_slot=start,
-                end_slot=start + 255,
+                end_slot=start + 16 * spe - 1,
                 capture_end_slot=end,
-                start_epoch=start // 16,
+                start_epoch=start // spe,
                 reward_view=agent_env["AI_REWARD_VIEW"],
                 prompt_cache_key=agent_env["AI_PROMPT_CACHE_KEY"],
                 prysm_version=beacon("node/version")["data"],
@@ -415,13 +424,13 @@ def execute(args):
             )
             write(run / "manifest.json", manifest)
             rollout = True
-            manifest["nodes"] = list(pool.map(lambda v: reload_node(args, start, v), VALIDATORS))
-        if time.time() >= t0 + start * 6:
+            manifest["nodes"] = list(pool.map(lambda v: reload_node(args, start, v, sps, spe), VALIDATORS))
+        if time.time() >= t0 + start * sps:
             raise RuntimeError("service reload missed aligned start")
         manifest["status"] = "running"
         write(run / "manifest.json", manifest)
-        print(f"{run.name} slots {start}..{end}", flush=True)
-        capture(run, start, end, t0, summary)
+        print(f"{run.name} slots {start}..{end} ({sps}s/slot, {spe} slots/epoch)", flush=True)
+        capture(run, start, end, t0, summary, sps, spe)
     except BaseException as exc:
         manifest.update(status="failed", failure=type(exc).__name__)
         if rollout:
@@ -481,8 +490,10 @@ def finish_archive(run, manifest, summary):
         system = json.loads(line)["request"]["messages"][0]["content"]
         prompts[v] = hashlib.sha256(system.encode()).hexdigest()
     manifest.update(missing_round_logs=missing, system_prompt_sha256=prompts, finished_at=time.time())
+    spe = int(manifest.get("slots_per_epoch", 16))
+    expected_duties = 16 * (spe + len(VALIDATORS))
     if manifest["status"] == "completed" and (
-        missing or summary["duty_count"] != 512 or any(summary["missing_snapshots"].values())
+        missing or summary["duty_count"] != expected_duties or any(summary["missing_snapshots"].values())
     ):
         manifest["status"] = "incomplete"
     write(run / "chain_summary.json", summary)
@@ -495,7 +506,7 @@ def settle_capture(run, manifest, summary, *, rescan=False):
     summary["settled_complete"] = False
     write(run / "manifest.json", manifest)
     try:
-        complete = settle(run, manifest["start_slot"], summary)
+        complete = settle(run, manifest["start_slot"], summary, int(manifest.get("seconds_per_slot", 6)), int(manifest.get("slots_per_epoch", 16)))
         summary["settled_complete"] = complete
         manifest["status"] = "completed" if complete else "pending_settlement"
     except BaseException as exc:
