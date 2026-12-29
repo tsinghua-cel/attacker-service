@@ -52,7 +52,7 @@ def duties(epoch, spe=16):
     rows += [
         {"slot": int(c["slot"]), "validator_index": int(v), "role": "attester"}
         for c in committees
-        for v in c["validators"]
+        for v in (c.get("validators") or [])
     ]
     if (
         len(rows) != spe + len(VALIDATORS)
