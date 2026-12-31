@@ -140,8 +140,8 @@ def parse_args(argv=None):
         parser.error("invalid cluster id")
     if args.archive_to and not args.teardown:
         parser.error("--archive-to requires --teardown")
-    if (args.seconds_per_slot, args.slots_per_epoch) not in ((6, 16), (12, 32)):
-        parser.error("supported timing pairs are (6, 16) and (12, 32)")
+    if (args.seconds_per_slot, args.slots_per_epoch) not in ((6, 16), (12, 16), (12, 32)):
+        parser.error("supported timing pairs are (6, 16), (12, 16), and (12, 32)")
     suffix = "-" + args.cluster if args.cluster else ""
     args.root = args.root or (LEGACY.with_name(NETWORK + suffix) if suffix else ROOT)
     if not args.teardown or args.cluster:

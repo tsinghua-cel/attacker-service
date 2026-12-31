@@ -260,6 +260,7 @@ def overrides(args, validator, start, sps=6, spe=16):
                 key += f"-sps{sps}-spe{spe}-cap{getattr(args, 'el_mev_cap_ms', 2500)}"
         env.update(
             AI_PROMPT_CACHE_KEY=key,
+            AI_PROMPT_CACHE_RETENTION=("24h" if key else ""),
             AI_ALLOW_MS_DELAY=str(ms).lower(),
             AI_EL_MEV_BLIND=str(blind).lower(),
             AI_EL_MEV_RATE_GWEI_PER_MS=rate,
@@ -392,7 +393,7 @@ def execute(args):
     try:
         spec = beacon("config/spec")["data"]
         sps, spe = int(spec["SECONDS_PER_SLOT"]), int(spec["SLOTS_PER_EPOCH"])
-        if (sps, spe) not in ((6, 16), (12, 32)):
+        if (sps, spe) not in ((6, 16), (12, 16), (12, 32)):
             raise ValueError("unexpected chain timing")
         with ThreadPoolExecutor(max_workers=8) as pool:
             summary["initial_heads"] = list(pool.map(ready, VALIDATORS))

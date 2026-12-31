@@ -23,8 +23,9 @@ type Config struct {
 	Timeout         time.Duration
 	MaxTokens       int
 	TokenLimitField string
-	ReasoningEffort string
-	PromptCacheKey  string
+	ReasoningEffort      string
+	PromptCacheKey       string
+	PromptCacheRetention string
 }
 
 func first(names ...string) string {
@@ -44,8 +45,9 @@ func FromEnv() Config {
 		Timeout:         45 * time.Second,
 		MaxTokens:       2048,
 		TokenLimitField: first("AI_TOKEN_LIMIT_FIELD"),
-		ReasoningEffort: first("AI_REASONING_EFFORT"),
-		PromptCacheKey:  first("AI_PROMPT_CACHE_KEY"),
+		ReasoningEffort:      first("AI_REASONING_EFFORT"),
+		PromptCacheKey:       first("AI_PROMPT_CACHE_KEY"),
+		PromptCacheRetention: first("AI_PROMPT_CACHE_RETENTION"),
 	}
 	if n, err := strconv.Atoi(os.Getenv("AI_REQUEST_TIMEOUT_SECONDS")); err == nil && n > 0 && n <= 300 {
 		c.Timeout = time.Duration(n) * time.Second
@@ -66,6 +68,9 @@ func (c Config) Validate() error {
 		default:
 			return errors.New("invalid AI_REASONING_EFFORT")
 		}
+	}
+	if c.PromptCacheRetention != "" && c.PromptCacheRetention != "in_memory" && c.PromptCacheRetention != "24h" {
+		return errors.New("AI_PROMPT_CACHE_RETENTION must be in_memory or 24h")
 	}
 	if c.BaseURL == "" || c.Model == "" {
 		return errors.New("AI_BASE_URL and AI_MODEL are required")
@@ -89,6 +94,9 @@ func (c Config) RequestBody(system string, input json.RawMessage) (json.RawMessa
 	}
 	if c.PromptCacheKey != "" {
 		payload["prompt_cache_key"] = c.PromptCacheKey
+	}
+	if c.PromptCacheRetention != "" {
+		payload["prompt_cache_retention"] = c.PromptCacheRetention
 	}
 	return json.Marshal(payload)
 }

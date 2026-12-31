@@ -148,3 +148,25 @@ func TestPromptCacheKeyAndUsage(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptCacheRetention(t *testing.T) {
+	c := Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-6.1-sol", PromptCacheKey: "k1", PromptCacheRetention: "24h"}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected valid 24h retention, got %v", err)
+	}
+	raw, err := c.RequestBody("sys", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("RequestBody error: %v", err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if body["prompt_cache_retention"] != "24h" || body["prompt_cache_key"] != "k1" {
+		t.Fatalf("unexpected cache fields: %#v", body)
+	}
+	bad := Config{BaseURL: "https://api.openai.com/v1", Model: "gpt-6.1-sol", PromptCacheRetention: "7d"}
+	if err := bad.Validate(); err == nil {
+		t.Fatalf("expected invalid retention to fail validation")
+	}
+}

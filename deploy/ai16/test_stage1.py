@@ -1225,3 +1225,36 @@ class Timing12s32SpeTests(unittest.TestCase):
         self.assertEqual(bg["validator"][0]["attacker_start_slot"], 256)
         self.assertEqual(bg["validator"][0]["attacker_end_slot"], 383)
         self.assertEqual(len(bg["slots"]), 128)
+
+
+class Timing12s16SpeTests(unittest.TestCase):
+    def test_12s_16spe_overrides_and_cache_retention(self):
+        args = argparse.Namespace(
+            run_id="S12-12S16-TEST",
+            scenario="B2",
+            bg=[0, 1],
+            block_delay_ms=5600,
+            vote_delay_ms=13000,
+            allow_ms_delay=True,
+            allow_attest_wait=True,
+            proposer_mode="auto",
+            attester_mode="auto",
+            el_mev_blind=False,
+            el_mev_rate=500,
+            el_mev_cap_ms=5000,
+            el_mev_threshold_ms=0,
+            lead_slots=3,
+            timeout=15,
+            post_settle_epochs=4,
+            prompt_cache_key=None,
+        )
+        env = runner.overrides(args, 2, 32, sps=12, spe=16)
+        self.assertEqual(env["AI_START_OBSERVE_SLOT"], 64)
+        self.assertEqual(env["AI_END_TARGET_SLOT"], 287)
+        self.assertGreaterEqual(env["AI_MAX_RUNTIME_SECONDS"], 4800)
+        self.assertIn("sps12-spe16-cap5000", env["AI_PROMPT_CACHE_KEY"])
+        self.assertEqual(env["AI_PROMPT_CACHE_RETENTION"], "24h")
+        bg = runner.background_strategy(args, 0, 32, spe=16)
+        self.assertEqual(bg["validator"][0]["attacker_start_slot"], 128)
+        self.assertEqual(bg["validator"][0]["attacker_end_slot"], 191)
+        self.assertEqual(len(bg["slots"]), 64)
