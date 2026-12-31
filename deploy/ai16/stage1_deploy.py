@@ -18,7 +18,7 @@ SUBNET = "10.186.19.0/24"
 REFERENCE = Path("/root/tscel/bf_workspace/v5/config")
 
 
-def copy_settings(source, destination, node, subnet=SUBNET):
+def copy_settings(source, destination, node, subnet=SUBNET, broadcast_jitter_min_ms=0, broadcast_jitter_max_ms=0):
     settings = dict(
         line.split("=", 1)
         for line in source.read_text().splitlines()
@@ -34,6 +34,8 @@ def copy_settings(source, destination, node, subnet=SUBNET):
         AI_STOP_AT_UNIX="",
         AI_DATA_DIR="/data/ai",
         AI_ROUND_LOG_FILE="",
+        BROADCAST_JITTER_MIN_MS=str(broadcast_jitter_min_ms),
+        BROADCAST_JITTER_MAX_MS=str(broadcast_jitter_max_ms),
     )
     for name, value in [
         ("NO_PROXY", ",".join(dict.fromkeys(skip))),
@@ -46,7 +48,7 @@ def copy_settings(source, destination, node, subnet=SUBNET):
             out.write(f"{key}={value}\n")
 
 
-def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None, seconds_per_slot=6, slots_per_epoch=16):
+def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PREFIX, subnet=SUBNET, env_dir=None, seconds_per_slot=6, slots_per_epoch=16, broadcast_jitter_min_ms=0, broadcast_jitter_max_ms=0):
     root = manage.safe_root(root or ROOT)
     manage.validate_cluster(network, prefix, subnet)
     if not binary.is_file():
@@ -60,7 +62,7 @@ def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PRE
     root.mkdir(mode=0o700, parents=True)
     cluster = base.Deployment(root / "fresh", root / "fresh-reference", network, prefix, subnet, seconds_per_slot=seconds_per_slot, slots_per_epoch=slots_per_epoch)
     with manage.cluster_lock(root):
-        prepare(cluster, binary, env_dir or LEGACY / "env", beacon_binary)
+        prepare(cluster, binary, env_dir or LEGACY / "env", beacon_binary, broadcast_jitter_min_ms=broadcast_jitter_min_ms, broadcast_jitter_max_ms=broadcast_jitter_max_ms)
         # Preserve ownership for cleanup if startup fails before deployment.json is published.
         pending = cluster.root / "pending.json"
         pending.write_text(json.dumps(dict(project="stage1", root=str(root), experiment=network,
@@ -70,7 +72,7 @@ def deploy(binary, *, beacon_binary=None, root=None, network=NETWORK, prefix=PRE
         pending.unlink()
 
 
-def prepare(cluster, binary, env_dir, beacon_binary=None):
+def prepare(cluster, binary, env_dir, beacon_binary=None, broadcast_jitter_min_ms=0, broadcast_jitter_max_ms=0):
     root = cluster.root.parent
     for folder in (root / "logs", root / "bin", root / "env", cluster.ref, cluster.root / "bin", cluster.root / "logs"):
         folder.mkdir(parents=True)
@@ -83,7 +85,7 @@ def prepare(cluster, binary, env_dir, beacon_binary=None):
         (cluster.root / "bin" / name).symlink_to(Path("../../bin") / name)
     for node in range(1, 17):
         name = f"node-{node:02d}.env"
-        copy_settings(env_dir / name, root / "env" / name, node, cluster.subnet)
+        copy_settings(env_dir / name, root / "env" / name, node, cluster.subnet, broadcast_jitter_min_ms=broadcast_jitter_min_ms, broadcast_jitter_max_ms=broadcast_jitter_max_ms)
     chain = (REFERENCE / "config.yml").read_text().replace("0x200000", "0x220000")
     (cluster.ref / "config.yml").write_text(chain)
     genesis = json.loads((REFERENCE / "genesis.json").read_text())
@@ -133,6 +135,8 @@ def parse_args(argv=None):
     parser.add_argument("--env-dir", type=Path, default=LEGACY / "env")
     parser.add_argument("--seconds-per-slot", type=int, default=6)
     parser.add_argument("--slots-per-epoch", type=int, default=16)
+    parser.add_argument("--broadcast-jitter-min-ms", type=int, default=0)
+    parser.add_argument("--broadcast-jitter-max-ms", type=int, default=0)
     parser.add_argument("--teardown", action="store_true")
     parser.add_argument("--archive-to", type=Path)
     args = parser.parse_args(argv)
@@ -142,6 +146,10 @@ def parse_args(argv=None):
         parser.error("--archive-to requires --teardown")
     if (args.seconds_per_slot, args.slots_per_epoch) not in ((6, 16), (12, 16), (12, 32)):
         parser.error("supported timing pairs are (6, 16), (12, 16), and (12, 32)")
+    if args.broadcast_jitter_min_ms < 0 or args.broadcast_jitter_max_ms < 0 or args.broadcast_jitter_max_ms > 10000:
+        parser.error("broadcast jitter bounds must be in 0..10000 ms")
+    if (args.broadcast_jitter_min_ms > 0 or args.broadcast_jitter_max_ms > 0) and args.broadcast_jitter_max_ms < args.broadcast_jitter_min_ms:
+        parser.error("--broadcast-jitter-max-ms must be >= --broadcast-jitter-min-ms")
     suffix = "-" + args.cluster if args.cluster else ""
     args.root = args.root or (LEGACY.with_name(NETWORK + suffix) if suffix else ROOT)
     if not args.teardown or args.cluster:
@@ -167,7 +175,7 @@ def main(argv=None):
     if args.teardown:
         teardown(**settings, archive_to=args.archive_to)
     else:
-        deploy(args.binary, **settings, env_dir=args.env_dir, beacon_binary=args.beacon_binary, seconds_per_slot=args.seconds_per_slot, slots_per_epoch=args.slots_per_epoch)
+        deploy(args.binary, **settings, env_dir=args.env_dir, beacon_binary=args.beacon_binary, seconds_per_slot=args.seconds_per_slot, slots_per_epoch=args.slots_per_epoch, broadcast_jitter_min_ms=args.broadcast_jitter_min_ms, broadcast_jitter_max_ms=args.broadcast_jitter_max_ms)
 
 
 if __name__ == "__main__":

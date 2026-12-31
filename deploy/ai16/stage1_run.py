@@ -419,6 +419,8 @@ def execute(args):
                 start_epoch=start // spe,
                 reward_view=agent_env["AI_REWARD_VIEW"],
                 prompt_cache_key=agent_env["AI_PROMPT_CACHE_KEY"],
+                broadcast_jitter_min_ms=int(dict(l.split("=", 1) for l in (args.root / "env/node-01.env").read_text().splitlines() if "=" in l and not l.startswith("#")).get("BROADCAST_JITTER_MIN_MS", "0") or 0) if (args.root / "env/node-01.env").exists() else 0,
+                broadcast_jitter_max_ms=int(dict(l.split("=", 1) for l in (args.root / "env/node-01.env").read_text().splitlines() if "=" in l and not l.startswith("#")).get("BROADCAST_JITTER_MAX_MS", "0") or 0) if (args.root / "env/node-01.env").exists() else 0,
                 prysm_version=beacon("node/version")["data"],
                 beacon_binary_sha256=hashlib.sha256((args.root / "bin/beacon-chain").read_bytes()).hexdigest(),
                 binary_sha256=hashlib.sha256((args.root / "bin/attacker").read_bytes()).hexdigest(),

@@ -94,6 +94,9 @@ func (s *AttestAPI) BeforeBroadCast(slot uint64) types.AttackerResponse {
 	if !report {
 		observeDefaultBroadcast(s.b, uid, "AttestBeforeBroadCast", slot)
 	}
+	if result.Cmd != types.CMD_RETURN {
+		applyBroadcastJitter(s.b, uid, "AttestBeforeBroadCast", slot)
+	}
 	if report {
 		log.WithFields(log.Fields{
 			"cmd":      result.Cmd,

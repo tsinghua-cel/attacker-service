@@ -115,6 +115,9 @@ func (s *BlockAPI) todoActionsWithSlot(slot uint64, name string) types.AttackerR
 	if !report && name == "BlockBeforeBroadCast" {
 		observeDefaultBroadcast(s.b, uid, "BlockBeforeBroadCast", slot)
 	}
+	if name == "BlockBeforeBroadCast" && result.Cmd != types.CMD_RETURN {
+		applyBroadcastJitter(s.b, uid, "BlockBeforeBroadCast", slot)
+	}
 	if report {
 
 		log.WithFields(log.Fields{
